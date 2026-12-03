@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+data
+brevora_index
+pdf
+results.txt
+venv
+.venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.ruff_cache
+tests
+*.log

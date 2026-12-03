@@ -1,0 +1,26 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Local user data, indexes, and uploaded/reference documents
+data/
+brevora_index/
+**/index.faiss
+**/index.pkl
+pdf/
+*.pdf
+*.docx
+*.pptx
+!sample_docs/
+!sample_docs/**
+
+# Python / tool caches & logs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+results.txt
+*.log

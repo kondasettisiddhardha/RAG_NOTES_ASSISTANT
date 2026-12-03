@@ -1,0 +1,14 @@
+Notes Assistant Sample Study Guide
+
+1. Hybrid Retrieval
+Hybrid retrieval combines dense vector similarity search with sparse BM25 keyword matching.
+Dense vectors capture semantic meaning and synonyms, while BM25 excels at exact technical terms, acronyms, and identifiers.
+Reciprocal Rank Fusion (RRF) merges both ranked lists using score = 1 / (60 + rank), favoring passages that perform well across both methods.
+
+2. Cross-Encoder Reranking
+After initial retrieval gathers top candidate passages, a cross-encoder model scores each (query, passage) pair jointly.
+Unlike bi-encoders that embed query and passage separately, cross-encoders inspect full token-level interactions between the query and candidate text, improving Hit@1 precision.
+
+3. Neighbor Chunk Expansion
+Splitting long documents into fixed-size chunks can separate a heading or condition from the details that follow it.
+Neighbor expansion includes the immediately preceding and following chunks from the same source file and restores reading order before sending context to the language model.

@@ -1,0 +1,329 @@
+"""Unit tests for RAG.py (no network, no real API keys, no model downloads)."""
+import json
+
+import pytest
+from docx import Document as DocxDocument
+from langchain_core.documents import Document
+from pptx import Presentation
+
+import RAG
+from tests.conftest import FakeEmbeddings, FakeLLM
+
+
+def _write_minimal_pdf(path, text="Hello Brevora PDF"):
+    safe = text.replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET".encode("latin-1")
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offs = []
+    for o in objs:
+        offs.append(len(pdf))
+        pdf.extend(o)
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+    for off in offs:
+        pdf.extend(f"{off:010d} 00000 n \n".encode())
+    pdf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    path.write_bytes(bytes(pdf))
+
+
+def test_load_file_all_supported_formats_and_labels(tmp_path):
+    pdf_p = tmp_path / "sample.pdf"
+    _write_minimal_pdf(pdf_p, "PDF page text")
+    pdf_docs = RAG.load_file(pdf_p)
+    assert len(pdf_docs) == 1
+    assert "PDF page text" in pdf_docs[0].page_content
+    assert RAG.loc(pdf_docs[0]) == "p.1"
+    assert RAG.src(pdf_docs[0]) == "sample.pdf"
+
+    docx_p = tmp_path / "sample.docx"
+    d = DocxDocument()
+    d.add_paragraph("Word paragraph content")
+    tbl = d.add_table(rows=1, cols=2)
+    tbl.cell(0, 0).text = "ColA"
+    tbl.cell(0, 1).text = "ColB"
+    d.save(docx_p)
+    docx_docs = RAG.load_file(docx_p)
+    assert "Word paragraph content" in docx_docs[0].page_content
+    assert "ColA | ColB" in docx_docs[0].page_content
+    assert RAG.loc(docx_docs[0]) == "part 1"
+
+    pptx_p = tmp_path / "sample.pptx"
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[1])
+    slide.shapes.title.text = "Slide Title"
+    slide.placeholders[1].text = "Slide Body"
+    prs.save(pptx_p)
+    pptx_docs = RAG.load_file(pptx_p)
+    assert "Slide Title" in pptx_docs[0].page_content
+    assert RAG.loc(pptx_docs[0]) == "slide 1"
+
+    txt_p = tmp_path / "sample.txt"
+    txt_p.write_text("Alpha paragraph\n\nBeta paragraph", encoding="utf-8")
+    txt_docs = RAG.load_file(txt_p)
+    assert RAG.loc(txt_docs[0]) == "part 1"
+
+    md_p = tmp_path / "sample.md"
+    md_p.write_text("# Heading\n\nMarkdown body", encoding="utf-8")
+    md_docs = RAG.load_file(md_p)
+    assert RAG.loc(md_docs[0]) == "part 1"
+    assert "Markdown body" in md_docs[0].page_content
+
+    bad_p = tmp_path / "sample.xyz"
+    bad_p.write_text("nope", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported"):
+        RAG.load_file(bad_p)
+
+    empty_p = tmp_path / "empty.txt"
+    empty_p.write_text("   \n\n  ", encoding="utf-8")
+    with pytest.raises(ValueError, match="No readable text"):
+        RAG.load_file(empty_p)
+
+
+def test_chunk_metadata_preserved_and_expand_rules(tmp_path):
+    fa = tmp_path / "a.txt"
+    fb = tmp_path / "b.txt"
+    fa.write_text("\n\n".join(f"FileA chunk {i} " + ("a " * 350) for i in range(4)), encoding="utf-8")
+    fb.write_text("FileB chunk 0 " + ("b " * 350), encoding="utf-8")
+
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", chunk_size=500, overlap=50,
+        rate_limited=False,
+    )
+    kb.add_file(fa)
+    kb.add_file(fb)
+
+    s = kb.searcher
+    assert all(d.metadata.get("source") and d.metadata.get("label") for d in s.docs)
+
+    # Pick a middle chunk of a.txt and verify expand stays inside a.txt, restores reading order, and caps chars
+    a_indices = [i for i, d in enumerate(s.docs) if RAG.src(d) == "a.txt"]
+    last_a = s.docs[a_indices[-1]]
+    expanded = s.expand([last_a], top_n=1)
+    assert all(RAG.src(d) == "a.txt" for d in expanded)
+    positions = [s._pos[RAG._key(d)] for d in expanded]
+    assert positions == sorted(positions)
+
+    capped = s.expand([s.docs[a_indices[1]]], top_n=1, max_chars=len(s.docs[a_indices[1]].page_content) + 10)
+    assert len(capped) == 1
+
+
+def test_is_toc_detection():
+    toc_doc = Document(
+        page_content=(
+            "1. Introduction ........ 1\n"
+            "2. Architecture ........ 4\n"
+            "3. Evaluation .......... 9\n"
+            "4. Conclusion .......... 15\n"
+        )
+    )
+    prose_doc = Document(
+        page_content=(
+            "Hybrid search fuses dense vectors and BM25.\n"
+            "Reciprocal rank fusion merges rankings.\n"
+            "Cross-encoders rerank the top candidates.\n"
+            "Neighbor chunks preserve context across breaks.\n"
+        )
+    )
+    short_doc = Document(page_content="1. Intro .... 1\n2. Body .... 2")
+    assert RAG._is_toc(toc_doc) is True
+    assert RAG._is_toc(prose_doc) is False
+    assert RAG._is_toc(short_doc) is False
+
+
+def test_retrieval_query_followup_detection():
+    hist = [
+        {"role": "user", "content": "How does Brevora perform diarization?"},
+        {"role": "assistant", "content": "It uses MFCC features and KMeans."},
+    ]
+    assert RAG._retrieval_query("and why?", hist) == "How does Brevora perform diarization? and why?"
+    assert RAG._retrieval_query("explain it more", hist) == "How does Brevora perform diarization? explain it more"
+    # Standalone short query should NOT be polluted by history
+    assert RAG._retrieval_query("speaker diarization", hist) == "speaker diarization"
+    # Long follow-up (>= 8 words) stays standalone
+    long_q = "Can you explain the full clustering pipeline in more detail please?"
+    assert RAG._retrieval_query(long_q, hist) == long_q
+
+
+def test_retry_seconds_and_short_error_redacts_secrets():
+    assert RAG._retry_seconds("Please try again in 250ms") == pytest.approx(0.25)
+    assert RAG._retry_seconds("Please try again in 6.34s") == pytest.approx(6.34)
+    assert RAG._retry_seconds("retry in 1m2.5s") == pytest.approx(62.5)
+    assert RAG._retry_seconds("retry in 1h0m5s") == pytest.approx(3605.0)
+    assert RAG._retry_seconds("no retry hint") is None
+
+    msg = "413 Request failed for Bearer gsk_supersecretkey12345 Limit 6000, Requested 8500 " + ("z" * 200)
+    short = RAG._short_error(msg)
+    assert "gsk_supersecretkey12345" not in short
+    assert "[REDACTED]" in short
+    assert "[limit 6000 tokens, requested 8500]" in short
+    assert len(short) <= 210
+
+
+def test_call_llm_fallback_dead_skip_empty_and_429_wait(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(RAG.time, "sleep", lambda s: sleeps.append(s))
+
+    attempts = {"flaky": 0}
+
+    def get_llm(name):
+        if name == "dead":
+            return FakeLLM(invoke_fn=lambda p, **kw: (_ for _ in ()).throw(RuntimeError("decommissioned")))
+        if name == "empty":
+            return FakeLLM(invoke_fn=lambda p, **kw: "<think>hidden</think>   ")
+        if name == "flaky":
+            def flaky(p, **kw):
+                attempts["flaky"] += 1
+                if attempts["flaky"] == 1:
+                    raise RuntimeError("429 Rate limit: try again in 2s")
+                return "recovered reply"
+
+            return FakeLLM(invoke_fn=flaky)
+        return FakeLLM(invoke_fn=lambda p, **kw: "unused")
+
+    monkeypatch.setattr(RAG, "get_llm", get_llm)
+    monkeypatch.setattr(RAG, "LLM_MODELS", ["dead", "empty", "flaky"])
+
+    assert RAG.call_llm("hello") == "recovered reply"
+    assert "dead" in RAG._dead_models
+    assert sleeps == [3.0]
+
+    # When all fail, returns formatted All models failed string
+    monkeypatch.setattr(RAG, "LLM_MODELS", ["dead", "empty"])
+    out = RAG.call_llm("hello")
+    assert out.startswith("All models failed:")
+    assert "skipped" in out
+
+
+def test_shrinking_retries_after_413():
+    calls = []
+
+    def run(cap, use_history, mt):
+        calls.append((cap, use_history, mt))
+        if cap is None:
+            return "All models failed:\n[m1] 413 Request too large", ["d1", "d2"]
+        return "ok", ["d1"]
+
+    text, docs = RAG._shrinking(run)
+    assert text == "ok"
+    assert docs == ["d1"]
+    assert calls == [(None, True, None), (4000, True, 1500)]
+
+
+def test_parse_quiz_valid_and_malformed():
+    good = 'Here you go:\n```json\n' + json.dumps([
+        {"question": "Q1", "options": ["A", "B", "C", "D"], "answer_index": 2, "explanation": "Because C."},
+        {"question": "Bad index", "options": ["A", "B"], "answer_index": 9},
+        {"missing": "fields"},
+    ]) + "\n```"
+    parsed = RAG.parse_quiz(good)
+    assert len(parsed) == 1
+    assert parsed[0]["answer_index"] == 2
+
+    assert RAG.parse_quiz("not json at all") is None
+    assert RAG.parse_quiz("[]") is None
+    assert RAG.parse_quiz("[{broken json}]") is None
+
+
+def test_cited_sources_boundary_and_fallback():
+    d1 = Document(page_content="one", metadata={"source": "guide.pdf", "page": 0, "label": "p.1"})
+    d10 = Document(page_content="ten", metadata={"source": "guide.pdf", "page": 9, "label": "p.10"})
+    d2 = Document(page_content="two", metadata={"source": "slides.pptx", "page": 1, "label": "slide 2"})
+
+    # Citing p.10 must NOT falsely match p.1
+    hits = RAG.cited_sources("See [guide.pdf p.10] for details.", [d1, d10, d2])
+    assert hits == [d10]
+
+    # Falls back to all docs when no citation matches
+    assert RAG.cited_sources("Unformatted answer.", [d1, d10]) == [d1, d10]
+
+
+def test_knowledge_base_lifecycle_rollback_stale_and_rebuild(tmp_path):
+    files_dir = tmp_path / "files"
+    files_dir.mkdir()
+    f1 = files_dir / "one.txt"
+    f1.write_text("First document about transformers.", encoding="utf-8")
+    f2 = files_dir / "two.txt"
+    f2.write_text("Second document about FAISS.", encoding="utf-8")
+
+    emb = FakeEmbeddings()
+    kb = RAG.KnowledgeBase(tmp_path / "idx", embeddings=emb, embed_id="fake:v1", rate_limited=False)
+    n1 = kb.add_file(f1)
+    assert n1 >= 1
+    assert kb.files() == ["one.txt"]
+    assert kb.chunk_count("one.txt") == n1
+
+    # Duplicate raises ValueError
+    with pytest.raises(ValueError, match="already attached"):
+        kb.add_file(f1)
+
+    # Failed add on batch 2 rolls back batch 1 without leaving partial file in index
+    big_f = files_dir / "big.txt"
+    big_f.write_text("\n\n".join(f"Batch chunk {i} " + ("x " * 120) for i in range(25)), encoding="utf-8")
+
+    class FailSecondBatch(FakeEmbeddings):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def embed_documents(self, texts):
+            self.calls += 1
+            if self.calls >= 2:
+                raise RuntimeError("boom")
+            return super().embed_documents(texts)
+
+    kb_fail = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FailSecondBatch(), chunk_size=200, overlap=20,
+        embed_id="fake:v1", rate_limited=False,
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        kb_fail.add_file(big_f)
+    assert kb_fail.files() == ["one.txt"]
+    big_f.unlink()
+
+    # Add f2 cleanly, then remove f1 and verify stale rebuild respects disk files
+    kb = RAG.KnowledgeBase(tmp_path / "idx", embeddings=emb, embed_id="fake:v1", rate_limited=False)
+    kb.add_file(f2)
+    assert kb.files() == ["one.txt", "two.txt"]
+    kb.remove_file("one.txt")
+    f1.unlink()
+    assert kb.files() == ["two.txt"]
+
+    # Stale index detection when embed_id changes
+    kb_new = RAG.KnowledgeBase(tmp_path / "idx", embeddings=emb, embed_id="fake:v2", rate_limited=False)
+    assert kb_new.stale is True
+    assert kb_new.vector is None
+    res = kb_new.rebuild(files_dir)
+    assert res == [("two.txt", 1)]
+    assert kb_new.stale is False
+    assert kb_new.files() == ["two.txt"]
+
+
+def test_throttle_with_simulated_clock(monkeypatch):
+    clock = [100.0]
+    waits = []
+
+    def fake_time():
+        return clock[0]
+
+    def fake_sleep(sec):
+        waits.append(sec)
+        clock[0] += sec
+
+    monkeypatch.setattr(RAG.time, "time", fake_time)
+    monkeypatch.setattr(RAG.time, "sleep", fake_sleep)
+
+    th = RAG._Throttle(per_min=100)
+    th.wait(60)
+    assert waits == []
+    # Next 60 tokens exceed 100/min -> waits until 60s window expires
+    th.wait(60, on_wait=lambda s: waits.append(("cb", s)))
+    assert any(isinstance(w, tuple) and w[0] == "cb" for w in waits)
+    assert clock[0] >= 160.0

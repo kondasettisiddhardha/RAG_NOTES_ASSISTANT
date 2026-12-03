@@ -1,0 +1,15 @@
+services:
+  notes-assistant:
+    build: .
+    env_file:
+      - .env
+    environment:
+      - NOTES_DATA_DIR=/app/data
+    ports:
+      - "8501:8501"
+    volumes:
+      - notes_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  notes_data:
