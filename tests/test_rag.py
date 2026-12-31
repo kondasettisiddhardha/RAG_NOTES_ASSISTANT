@@ -245,7 +245,8 @@ def test_cited_sources_boundary_and_fallback():
     assert RAG.cited_sources("Unformatted answer.", [d1, d10]) == [d1, d10]
 
 
-def test_knowledge_base_lifecycle_rollback_stale_and_rebuild(tmp_path):
+def test_knowledge_base_lifecycle_rollback_stale_and_rebuild(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOTES_DATA_DIR", str(tmp_path))
     files_dir = tmp_path / "files"
     files_dir.mkdir()
     f1 = files_dir / "one.txt"
@@ -343,6 +344,7 @@ def test_rerank_available_uses_find_spec_without_importing(monkeypatch):
 
 
 def test_lazy_embeddings_deferred_until_embed_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOTES_DATA_DIR", str(tmp_path))
     calls = {"n": 0}
     fake = FakeEmbeddings()
 
@@ -416,3 +418,17 @@ def test_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
     expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
     assert RAG.VERSION == expected
+
+
+def test_knowledge_base_refuses_pickle_index_outside_data_dir(tmp_path, monkeypatch):
+    trusted_dir = tmp_path / "trusted_data"
+    outside_dir = tmp_path / "untrusted_outside"
+    trusted_dir.mkdir()
+    outside_dir.mkdir()
+    (outside_dir / "index.faiss").write_bytes(b"fake")
+    (outside_dir / "index.pkl").write_bytes(b"fake")
+    (outside_dir / "embed.json").write_text(json.dumps({"id": "fake:v1"}), encoding="utf-8")
+
+    monkeypatch.setenv("NOTES_DATA_DIR", str(trusted_dir))
+    with pytest.raises(ValueError, match="outside trusted data directory"):
+        RAG.KnowledgeBase(outside_dir, embeddings=FakeEmbeddings(), embed_id="fake:v1", rate_limited=False)

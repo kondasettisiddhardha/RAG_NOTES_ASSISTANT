@@ -371,6 +371,18 @@ def rerank_available():
 # ----------------------------------------------------------------------------
 # KnowledgeBase: the documents of ONE chat
 # ----------------------------------------------------------------------------
+def _ensure_trusted_index_path(path):
+    """Allow pickle deserialization only for indexes inside the app's configured data directory."""
+    trusted_root = Path(os.environ.get("NOTES_DATA_DIR", "data")).resolve()
+    resolved = Path(path).resolve()
+    try:
+        resolved.relative_to(trusted_root)
+    except ValueError as e:
+        raise ValueError(
+            f"Refusing to load FAISS pickle index outside trusted data directory ({trusted_root}): {resolved}"
+        ) from e
+
+
 class KnowledgeBase:
     def __init__(self, path, embeddings=None, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP,
                  embed_id=None, rate_limited=None):
@@ -389,7 +401,10 @@ class KnowledgeBase:
             if self._saved_embed_id() != self.embed_id:
                 self.stale = True
             else:
-                # Indexes are only loaded from local directories written by this app.
+                # Security note: FAISS.load_local uses Python pickle (index.pkl), which can execute
+                # arbitrary code on untrusted files. Only deserialize indexes created by this app
+                # inside NOTES_DATA_DIR (never load downloaded or user-supplied index directories).
+                _ensure_trusted_index_path(self.path)
                 self.vector = FAISS.load_local(
                     str(self.path), self.embeddings, allow_dangerous_deserialization=True
                 )
