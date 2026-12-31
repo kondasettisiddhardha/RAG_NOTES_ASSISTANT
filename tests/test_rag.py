@@ -327,3 +327,46 @@ def test_throttle_with_simulated_clock(monkeypatch):
     th.wait(60, on_wait=lambda s: waits.append(("cb", s)))
     assert any(isinstance(w, tuple) and w[0] == "cb" for w in waits)
     assert clock[0] >= 160.0
+
+
+def test_rerank_available_uses_find_spec_without_importing(monkeypatch):
+    import importlib.util
+    import sys
+
+    monkeypatch.delitem(sys.modules, "sentence_transformers", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "sentence_transformers" else None)
+    assert RAG.rerank_available() is True
+    assert "sentence_transformers" not in sys.modules
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert RAG.rerank_available() is False
+
+
+def test_lazy_embeddings_deferred_until_embed_call(tmp_path, monkeypatch):
+    calls = {"n": 0}
+    fake = FakeEmbeddings()
+
+    def spy_get_embeddings():
+        calls["n"] += 1
+        return fake
+
+    monkeypatch.setattr(RAG, "get_embeddings", spy_get_embeddings)
+
+    idx_dir = tmp_path / "lazy_idx"
+    kb = RAG.KnowledgeBase(idx_dir, embed_id="fake:lazy", rate_limited=False)
+    assert calls["n"] == 0
+
+    doc = tmp_path / "note.txt"
+    doc.write_text("Lazy embedding initialization test passage.", encoding="utf-8")
+    kb.add_file(doc)
+    assert calls["n"] >= 1
+
+    # Reopening an existing saved index does not instantiate embeddings either
+    calls["n"] = 0
+    kb_reopen = RAG.KnowledgeBase(idx_dir, embed_id="fake:lazy", rate_limited=False)
+    assert calls["n"] == 0
+    assert kb_reopen.files() == ["note.txt"]
+
+    # Querying triggers lazy embedding lookup
+    kb_reopen.searcher.search("lazy embedding", mode="sim", k=1)
+    assert calls["n"] >= 1

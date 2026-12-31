@@ -13,6 +13,7 @@
     CHUNK_OVERLAP=150
     EXPAND_NEIGHBORS=1
 """
+import importlib.util
 import itertools
 import json
 import logging
@@ -104,6 +105,19 @@ def get_embeddings():
     if _embeddings is None:
         _embeddings = make_embeddings()
     return _embeddings
+
+
+class _LazyEmbeddings(Embeddings):
+    """Defers instantiating the real embedding model until the first embed call."""
+
+    def embed_documents(self, texts):
+        return get_embeddings().embed_documents(texts)
+
+    def embed_query(self, text):
+        return get_embeddings().embed_query(text)
+
+    def __call__(self, text):
+        return self.embed_query(text)
 
 
 # ----------------------------------------------------------------------------
@@ -338,11 +352,7 @@ class Searcher:
 
 
 def rerank_available():
-    try:
-        import sentence_transformers  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return importlib.util.find_spec("sentence_transformers") is not None
 
 
 # ----------------------------------------------------------------------------
@@ -352,7 +362,8 @@ class KnowledgeBase:
     def __init__(self, path, embeddings=None, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP,
                  embed_id=None, rate_limited=None):
         self.path = Path(path)
-        self.embeddings = embeddings or get_embeddings()
+        self._embeddings = embeddings
+        self.embeddings = embeddings if embeddings is not None else _LazyEmbeddings()
         self.embed_id = embed_id or EMBED_ID
         self.rate_limited = (EMBED_PROVIDER == "gemini") if rate_limited is None else rate_limited
         self.splitter = RecursiveCharacterTextSplitter(

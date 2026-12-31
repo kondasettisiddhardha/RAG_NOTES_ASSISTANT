@@ -213,8 +213,19 @@ ALL = st.session_state.chats
 
 
 @st.cache_resource(show_spinner=False)
+def _kb_cache():
+    return {}
+
+
 def get_kb(chat_id):
-    return RAG.KnowledgeBase(chats.index_path(chat_id))
+    cache = _kb_cache()
+    if chat_id not in cache:
+        cache[chat_id] = RAG.KnowledgeBase(chats.index_path(chat_id))
+    return cache[chat_id]
+
+
+def evict_kb(chat_id):
+    _kb_cache().pop(chat_id, None)
 
 
 def short(text, n=30):
@@ -222,18 +233,68 @@ def short(text, n=30):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+def has_index(cid):
+    return (chats.index_path(cid) / "index.faiss").exists()
+
+
 def is_empty(c):
     """A chat with no messages and no indexed files."""
-    return not c["messages"] and not (chats.index_path(c["id"]) / "index.faiss").exists()
+    return not c["messages"] and not has_index(c["id"])
 
 
-for _c in list(ALL.values()):  # drop leftover empty chats so the list stays clean
-    if _c["id"] != st.session_state.active and is_empty(_c):
-        chats.delete(ALL, _c["id"])
+def cleanup_empty_chats(keep_id=None):
+    keep = keep_id if keep_id is not None else st.session_state.get("active")
+    for _c in list(ALL.values()):  # drop leftover empty chats so the list stays clean
+        if _c["id"] != keep and is_empty(_c):
+            evict_kb(_c["id"])
+            chats.delete(ALL, _c["id"])
+
+
+def on_new_chat():
+    cur = ALL.get(st.session_state.active)
+    if cur is None or not is_empty(cur):  # reuse if already on an empty chat
+        st.session_state.active = chats.create(ALL)
+
+
+def on_select_chat(chat_id):
+    st.session_state.active = chat_id
+    cleanup_empty_chats(keep_id=chat_id)
+
+
+def on_delete_chat(chat_id):
+    chats.delete(ALL, chat_id)
+    evict_kb(chat_id)
+    if st.session_state.get("active") == chat_id:
+        remaining = chats.recent_first(ALL)
+        st.session_state.active = remaining[0]["id"] if remaining else chats.create(ALL)
+
+
+def on_remove_file(chat_id, filename):
+    target_kb = get_kb(chat_id)
+    target_kb.remove_file(filename)
+    (chats.files_dir(chat_id) / filename).unlink(missing_ok=True)
+    target_chat = ALL[chat_id]
+    target_chat["messages"].append(
+        {"role": "assistant", "kind": "note", "content": f"Removed **{filename}** from this chat."}
+    )
+    chats.touch(target_chat)
+    chats.save_all(ALL)
+
+
+def on_expand_history(chat_id):
+    st.session_state.setdefault("expanded_history", set()).add(chat_id)
+
+
+DEFAULT_VISIBLE_MESSAGES = 12
+
+if not st.session_state.get("_cleaned_empty"):
+    cleanup_empty_chats()
+    st.session_state._cleaned_empty = True
 
 cid = st.session_state.active
 chat = ALL[cid]
-kb = get_kb(cid)
+kb = get_kb(cid) if has_index(cid) else None
+files = kb.files() if kb is not None else []
 
 # ----------------------------------------------------------------------------
 # Sidebar: brand, Dark/Light mode toggle, New chat, Recent chats, Documents, Settings
@@ -250,10 +311,14 @@ with st.sidebar:
         width="stretch",
     ) or "Dark"
 
-    if st.button("New chat", icon=":material/add:", type="primary", width="stretch", key="new_chat"):
-        if not is_empty(chat):  # reuse if already on an empty chat
-            st.session_state.active = chats.create(ALL)
-            st.rerun()
+    st.button(
+        "New chat",
+        icon=":material/add:",
+        type="primary",
+        width="stretch",
+        key="new_chat",
+        on_click=on_new_chat,
+    )
 
     st.caption("Recent chats")
     with st.container(key="chatlist", height=240, border=False):
@@ -265,21 +330,24 @@ with st.sidebar:
             col_a, col_b = st.columns([6, 1], vertical_alignment="center")
             btn_key = f"{'active' if is_cur else 'chatbtn'}_{c['id']}"
             icon = ":material/chat:" if is_cur else ":material/chat_bubble_outline:"
-            if col_a.button(
+            col_a.button(
                 short(c["title"], 24),
                 key=btn_key,
                 icon=icon,
                 type="secondary" if is_cur else "tertiary",
                 width="stretch",
-            ):
-                st.session_state.active = c["id"]
-                st.rerun()
-            if col_b.button("×", key=f"del_{c['id']}", type="tertiary", help="Delete this conversation"):
-                chats.delete(ALL, c["id"])
-                get_kb.clear()
-                st.rerun()
+                on_click=on_select_chat,
+                args=(c["id"],),
+            )
+            col_b.button(
+                "×",
+                key=f"del_{c['id']}",
+                type="tertiary",
+                help="Delete this conversation",
+                on_click=on_delete_chat,
+                args=(c["id"],),
+            )
 
-    files = kb.files()
     with st.expander(f"Documents ({len(files)})", icon=":material/folder:", expanded=False):
         if not files:
             st.caption("No files attached yet. Use + in the message box.")
@@ -287,15 +355,14 @@ with st.sidebar:
             col_a, col_b = st.columns([5, 1], vertical_alignment="center")
             col_a.markdown(f":material/description: {short(f, 22)}")
             col_a.caption(f"{kb.chunk_count(f)} chunks")
-            if col_b.button("×", key=f"rm_{cid}_{f}", type="tertiary", help=f"Remove {f}"):
-                kb.remove_file(f)
-                (chats.files_dir(cid) / f).unlink(missing_ok=True)
-                chat["messages"].append(
-                    {"role": "assistant", "kind": "note", "content": f"Removed **{f}** from this chat."}
-                )
-                chats.touch(chat)
-                chats.save_all(ALL)
-                st.rerun()
+            col_b.button(
+                "×",
+                key=f"rm_{cid}_{f}",
+                type="tertiary",
+                help=f"Remove {f}",
+                on_click=on_remove_file,
+                args=(cid, f),
+            )
 
     with st.container(key="side_bottom"):
         with st.popover("Settings", icon=":material/settings:", width="stretch"):
@@ -323,7 +390,7 @@ with st.sidebar:
 
 st.html(theme_css(theme_mode))
 
-if kb.stale:  # index was built with a different embedding model (e.g. after Gemini -> Groq)
+if kb is not None and kb.stale:  # index was built with a different embedding model (e.g. after Gemini -> Groq)
     with st.status("Re-indexing this chat's files for the new embedding model…", expanded=True) as s:
         bar = st.progress(0)
         results = kb.rebuild(
@@ -531,7 +598,7 @@ value = st.chat_input(
 messages = chat["messages"]
 
 if not messages and not value:
-    has_files = bool(kb.files())
+    has_files = bool(files)
     with st.container(border=True):
         st.title("Ask your documents", anchor=False)
         st.write(
@@ -560,8 +627,20 @@ if not messages and not value:
         else:
             st.caption("Start by attaching a document below.")
 
-for i, m in enumerate(messages):
-    render_message(m, i)
+expanded_history = st.session_state.get("expanded_history", set())
+if len(messages) > DEFAULT_VISIBLE_MESSAGES and cid not in expanded_history:
+    start_idx = len(messages) - DEFAULT_VISIBLE_MESSAGES
+    st.button(
+        f"Show {start_idx} earlier message{'s' if start_idx != 1 else ''}",
+        key=f"show_older_{cid}",
+        on_click=on_expand_history,
+        args=(cid,),
+    )
+else:
+    start_idx = 0
+
+for i in range(start_idx, len(messages)):
+    render_message(messages[i], i)
 
 pending = st.session_state.pop("pending", None)
 if pending:  # Summarize or Quiz clicked under an answer (or on the empty chat)
@@ -574,7 +653,7 @@ if pending:  # Summarize or Quiz clicked under an answer (or on the empty chat)
     }
     render_message(user_msg, len(messages))
     messages.append(user_msg)
-    if not kb.files():
+    if not files:
         reply = {
             "role": "assistant",
             "kind": "note",
@@ -599,6 +678,8 @@ if value:
     text, uploads = unpack(value)
 
     for up in uploads:  # 1. index attached files
+        if kb is None:
+            kb = get_kb(cid)
         dest = chats.files_dir(cid) / Path(up.name).name
         dest.write_bytes(up.getvalue())
         with st.status(f"Indexing {up.name}…", expanded=True) as status:
@@ -643,7 +724,7 @@ if value:
         if chat["title"] == "New chat" or chat.get("auto_title"):
             chat["title"], chat["auto_title"] = short(text, 40), False
 
-        if not kb.files():
+        if not (kb.files() if kb is not None else []):
             reply = {
                 "role": "assistant",
                 "kind": "note",

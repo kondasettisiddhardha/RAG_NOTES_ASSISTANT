@@ -226,3 +226,71 @@ def test_ui_theme_toggle_light_and_dark(isolated_app):
     assert not at.exception
     assert "#FFFFFF" in at.html[0].value
 
+
+def test_ui_long_history_collapsed_and_targeted_cache_eviction(isolated_app, monkeypatch):
+    c_long, _ = _seed_chat_with_file(isolated_app, filename="long.txt", text="Long history test text.")
+    all_chats = chats.load_all()
+    c_other = chats.create(all_chats, title="Other Chat")
+    other_path = chats.files_dir(c_other) / "other.txt"
+    other_path.write_text("Other chat text.", encoding="utf-8")
+    RAG.KnowledgeBase(
+        chats.index_path(c_other), embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False
+    ).add_file(other_path)
+
+    for i in range(8):
+        all_chats[c_long]["messages"].append({"role": "user", "kind": "text", "content": f"User q {i}"})
+        all_chats[c_long]["messages"].append(
+            {
+                "role": "assistant",
+                "kind": "text",
+                "content": f"Assistant a {i}",
+                "sources": [],
+                "topic": f"User q {i}",
+            }
+        )
+    all_chats[c_long]["updated"] = "2026-12-01T12:00:00"
+    all_chats[c_other]["updated"] = "2026-12-01T11:00:00"
+    all_chats[c_other]["messages"].append({"role": "user", "kind": "text", "content": "Other q"})
+    chats.save_all(all_chats)
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
+    assert not at.exception
+    assert at.session_state["active"] == c_long
+
+    # 16 messages total, default visible is 12 -> 4 earlier messages hidden
+    show_btn = at.button(key=f"show_older_{c_long}")
+    assert "4 earlier messages" in show_btn.label
+    # Original index preserved on last message (index 15)
+    assert at.button(key=f"act_ask_{c_long}_15")
+
+    # Expanding reveals earlier messages
+    show_btn.click().run()
+    assert not at.exception
+    assert any("User q 0" in m.value for m in at.markdown)
+
+    # Load c_other into KB cache, then delete c_other and verify c_long stays cached
+    init_calls = {"n": 0}
+    orig_init = RAG.KnowledgeBase.__init__
+
+    def spy_init(self, *args, **kwargs):
+        init_calls["n"] += 1
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(RAG.KnowledgeBase, "__init__", spy_init)
+    at.button(key=f"chatbtn_{c_other}").click().run()
+    assert not at.exception
+    assert init_calls["n"] == 1  # c_other loaded once
+
+    at.button(key=f"del_{c_other}").click().run()
+    assert not at.exception
+    assert at.session_state["active"] == c_long
+
+    init_calls["n"] = 0
+    at.button(key="new_chat").click().run()
+    assert not at.exception
+    assert init_calls["n"] == 0  # empty New chat does not init KnowledgeBase
+
+    at.button(key=f"chatbtn_{c_long}").click().run()
+    assert not at.exception
+    assert init_calls["n"] == 0  # c_long remained cached after deleting c_other
+
