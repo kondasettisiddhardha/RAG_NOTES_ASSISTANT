@@ -680,8 +680,20 @@ if value:
     for up in uploads:  # 1. index attached files
         if kb is None:
             kb = get_kb(cid)
-        dest = chats.files_dir(cid) / Path(up.name).name
+        safe_name = Path(up.name).name
+        dest = chats.files_dir(cid) / safe_name
+        if safe_name in kb.files() or dest.exists():
+            reason = (
+                f"'{safe_name}' is already attached to this chat."
+                if safe_name in kb.files()
+                else f"a file named '{safe_name}' already exists in this chat."
+            )
+            note = f"Could not add **{up.name}**: {reason}"
+            messages.append({"role": "assistant", "kind": "note", "content": note})
+            render_message(messages[-1], len(messages) - 1)
+            continue
         dest.write_bytes(up.getvalue())
+        wrote_file = True
         with st.status(f"Indexing {up.name}…", expanded=True) as status:
             bar = st.progress(0.0)
             note_slot = st.empty()
@@ -702,11 +714,13 @@ if value:
                 status.update(label=f"Added {up.name} ({n} chunks)", state="complete")
                 note = f"Added **{up.name}** ({n} chunks). You can ask about it now."
             except ValueError as e:
-                dest.unlink(missing_ok=True)
+                if wrote_file:
+                    dest.unlink(missing_ok=True)
                 status.update(label=f"Could not add {up.name}", state="error")
                 note = f"Could not add **{up.name}**: {e}"
             except Exception as e:  # noqa: BLE001
-                dest.unlink(missing_ok=True)
+                if wrote_file:
+                    dest.unlink(missing_ok=True)
                 logger.warning("Failed to index %s (%s)", up.name, type(e).__name__)
                 status.update(label=f"Could not add {up.name}", state="error")
                 note = f"Could not add **{up.name}**. Check the file format and provider settings."

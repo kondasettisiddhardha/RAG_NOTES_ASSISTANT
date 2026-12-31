@@ -294,3 +294,32 @@ def test_ui_long_history_collapsed_and_targeted_cache_eviction(isolated_app, mon
     assert not at.exception
     assert init_calls["n"] == 0  # c_long remained cached after deleting c_other
 
+
+def test_ui_duplicate_upload_preserves_original_file(isolated_app, monkeypatch):
+    cid, doc_path = _seed_chat_with_file(
+        isolated_app, filename="demo.txt", text="ORIGINAL CONTENT FOR DEMO"
+    )
+    assert doc_path.exists()
+    original_bytes = doc_path.read_bytes()
+
+    dup_upload = SimpleNamespace(
+        name="demo.txt",
+        getvalue=lambda: b"OVERWRITE ATTEMPT",
+    )
+    submissions = iter([SimpleNamespace(text="", files=[dup_upload])])
+    orig_chat_input = st.chat_input
+
+    def fake_chat_input(*args, **kwargs):
+        orig_chat_input(*args, **kwargs)
+        return next(submissions, None)
+
+    monkeypatch.setattr(st, "chat_input", fake_chat_input)
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
+    assert not at.exception
+
+    saved = chats.load_all()[cid]["messages"]
+    assert any("already attached" in m["content"].lower() for m in saved)
+    assert doc_path.exists(), "Original stored file was deleted on duplicate upload!"
+    assert doc_path.read_bytes() == original_bytes, "Original stored file was overwritten!"
+
