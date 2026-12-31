@@ -442,7 +442,7 @@ def render_sources(m):
             st.text(s["text"])
 
 
-def render_actions(m, idx):
+def render_actions(m, idx, hide_followup_hint=False):
     """Ask / Summarize / Quiz directly below the Sources of every AI answer."""
     if m["role"] != "assistant" or m.get("kind") not in ("text", "quiz"):
         return
@@ -458,7 +458,7 @@ def render_actions(m, idx):
                 args=(label, idx),
                 width="content",
             )
-    if st.session_state.get("followup") == idx and not globals().get("value"):
+    if st.session_state.get("followup") == idx and not hide_followup_hint:
         st.caption("↳ Follow-up on this answer: type your question in the message box below.")
 
 
@@ -495,19 +495,19 @@ def render_answer_text(m, idx):
         st.markdown(m["content"])
 
 
-def render_body(m, idx):
+def render_body(m, idx, hide_followup_hint=False):
     render_answer_text(m, idx)
     render_sources(m)
-    render_actions(m, idx)
+    render_actions(m, idx, hide_followup_hint=hide_followup_hint)
 
 
-def render_message(m, idx):
+def render_message(m, idx, hide_followup_hint=False):
     if m["role"] == "user":
         with st.chat_message("user"):
             st.markdown(html.escape(m["content"]).replace("\n", "  \n"))
         return
     with st.chat_message("assistant"):
-        render_body(m, idx)
+        render_body(m, idx, hide_followup_hint=hide_followup_hint)
 
 
 def unpack(value):
@@ -534,18 +534,12 @@ def _make_reply(content, docs, topic, quiz=None):
     return reply
 
 
-def generate(kind, topic, history=None, stream=False):
+def generate(kind, topic, history=None):
     """The one place that calls the backend for Ask, Summarize and Quiz."""
     if kind == "Quiz":
         quiz, raw, docs = RAG.make_quiz(kb, topic, mode)
         out = raw if raw.startswith("All models failed") else "Not found in your documents."
         return _make_reply(out, docs, topic, quiz=quiz)
-    if not stream:
-        if kind == "Summarize":
-            out, docs = RAG.summarize(kb, topic, mode)
-        else:
-            out, docs = RAG.answer(kb, topic, mode, history)
-        return _make_reply(out, docs, topic)
 
     with st.status("Searching your documents…", expanded=False) as status:
         try:
@@ -640,7 +634,7 @@ else:
     start_idx = 0
 
 for i in range(start_idx, len(messages)):
-    render_message(messages[i], i)
+    render_message(messages[i], i, hide_followup_hint=bool(value))
 
 pending = st.session_state.pop("pending", None)
 if pending:  # Summarize or Quiz clicked under an answer (or on the empty chat)
@@ -667,9 +661,9 @@ if pending:  # Summarize or Quiz clicked under an answer (or on the empty chat)
                     reply = generate(kind, topic)
                 render_body(reply, len(messages))
             else:
-                reply = generate(kind, topic, stream=True)
+                reply = generate(kind, topic)
                 render_sources(reply)
-                render_actions(reply, len(messages))
+                render_actions(reply, len(messages), hide_followup_hint=bool(value))
     messages.append(reply)
     chats.touch(chat)
     chats.save_all(ALL)
@@ -747,9 +741,9 @@ if value:
             render_message(reply, len(messages))
         else:
             with st.chat_message("assistant"):
-                reply = generate("Ask", text, history, stream=True)
+                reply = generate("Ask", text, history)
                 render_sources(reply)
-                render_actions(reply, len(messages))
+                render_actions(reply, len(messages), hide_followup_hint=True)
         messages.append(reply)
 
     chats.touch(chat)

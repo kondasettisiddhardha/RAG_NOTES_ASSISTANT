@@ -407,3 +407,12 @@ def test_answer_and_stream_skip_llm_when_no_relevant_chunks(tmp_path, monkeypatc
     assert RAG.is_not_found("".join(gen))
     assert sdocs == []
     assert llm_calls["n"] == 0
+
+
+def test_version_matches_pyproject():
+    import tomllib
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert RAG.VERSION == expected

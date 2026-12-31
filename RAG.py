@@ -5,13 +5,11 @@
 * Searcher           4 retrieval modes: sim, mmr, hybrid, rerank (+ neighbour chunks)
 * answer / summarize / make_quiz   LLM tasks with page-level citations
 
-.env settings (all optional except the key):
-    GEMINI_API_KEY=...
-    LLM_MODELS=gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash-lite   # tried in order
-    RETRIEVAL_MODE=rerank        # sim | mmr | hybrid | rerank
-    CHUNK_SIZE=1000
-    CHUNK_OVERLAP=150
-    EXPAND_NEIGHBORS=1
+Configuration is loaded from environment variables (see .env.example):
+    LLM_PROVIDER, GROQ_API_KEY / GEMINI_API_KEY, GROQ_MODELS / LLM_MODELS,
+    EMBED_PROVIDER, LOCAL_EMBED_MODEL, RETRIEVAL_MODE, CHUNK_SIZE,
+    CHUNK_OVERLAP, MAX_CONTEXT_CHARS, MAX_VECTOR_DISTANCE, EXPAND_NEIGHBORS,
+    EMBED_TOKENS_PER_MIN, NOTES_DATA_DIR, PDF_PATH.
 """
 import importlib.util
 import itertools
@@ -20,6 +18,7 @@ import logging
 import os
 import re
 import time
+import tomllib
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -33,10 +32,19 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+def _load_version():
+    pyproject = Path(__file__).resolve().parent / "pyproject.toml"
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        return data.get("project", {}).get("version", "0.0.0")
+    except (OSError, tomllib.TOMLDecodeError):
+        return "0.0.0"
+
+
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-VERSION = "2026-11-07-shrink-413"  # shown by diagnose.py so you can check you have the latest file
+VERSION = _load_version()
 PDF_PATH = os.environ.get("PDF_PATH", "BREVORA_COMPLETE_PROJECT_GUIDE.pdf")  # used by eval
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", 1000))
 CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", 150))
