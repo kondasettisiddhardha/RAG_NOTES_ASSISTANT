@@ -212,6 +212,8 @@ if st.session_state.get("active") not in st.session_state.chats:
 ALL = st.session_state.chats
 
 
+# Shared per-process cache: single-user limitation (all sessions in one process share this dict
+# and the same on-disk chats.json; there is no auth or per-user isolation).
 @st.cache_resource(show_spinner=False)
 def _kb_cache():
     return {}

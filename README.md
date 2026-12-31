@@ -214,7 +214,7 @@ Then open `http://localhost:8501`.
 - **Third-Party Provider Privacy**: Free-tier LLM/embedding APIs (Groq, Gemini) may log or use submitted prompts and retrieved passages under their terms of service—do not upload confidential or sensitive documents when using external APIs.
 - **Local Pickle Indexes**: `FAISS.load_local(..., allow_dangerous_deserialization=True)` uses Python pickle files (`index.pkl`), which can execute arbitrary code if tampered with or loaded from an untrusted source. `RAG.KnowledgeBase` enforces a path check refusing to deserialize any index outside `NOTES_DATA_DIR` (default `data/`). Never point `NOTES_DATA_DIR` at untrusted folders or copy index files from external sources.
 - **No OCR for Scanned PDFs**: `PyPDFLoader` extracts embedded text only; image-only scanned PDFs raise a helpful error instead of indexing blank pages.
-- **Single-User Persistence**: `chats.json` is stored locally on disk without multi-user authentication or per-user isolation, making it best suited for local or single-user deployments.
+- **Single-User Persistence & Shared Cache**: `chats.json` is stored locally on disk and loaded KnowledgeBase indexes live in a shared per-process `st.cache_resource` cache (`_kb_cache()`). There is no authentication or per-user isolation—all browser sessions against the same server process share the same chats and cached indexes, making this app suitable for local or single-user deployments only.
 
 ---
 
