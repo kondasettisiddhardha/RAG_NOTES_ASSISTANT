@@ -6,6 +6,8 @@
 # Local user data, indexes, and uploaded/reference documents
 data/
 brevora_index/
+eval/docs/
+eval/index/
 **/index.faiss
 **/index.pkl
 pdf/

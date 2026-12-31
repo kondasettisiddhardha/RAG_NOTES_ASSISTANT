@@ -1,0 +1,31 @@
+question,expected_page,status
+What core problem does Brevora solve and what makes it offline-first?,,Drafted by AI – needs human verification
+What are the five main layers in Brevora's high-level system architecture?,,Drafted by AI – needs human verification
+Which Python library and minimum version are used for the Brevora user interface?,,Drafted by AI – needs human verification
+Why is a Hamming window function applied before extracting spectral features?,,Drafted by AI – needs human verification
+How are linear frequencies converted to the Mel scale and how many triangular filterbanks are used?,,Drafted by AI – needs human verification
+How is the fundamental pitch period selected from autocorrelation and what confirms a frame is voiced?,,Drafted by AI – needs human verification
+How does TextRank represent a transcript as a graph for extractive summarization?,,Drafted by AI – needs human verification
+How does Brevora handle long transcripts that exceed the transformer token window?,,Drafted by AI – needs human verification
+"What are ROUGE-1, ROUGE-2, and ROUGE-L used to measure in summary evaluation?",,Drafted by AI – needs human verification
+Why does the codebase prefer Path.resolve() over plain string concatenation for file paths?,,Drafted by AI – needs human verification
+What methods belong to the TextRankSummarizer class?,,Drafted by AI – needs human verification
+What does SummaryEvaluator compute in src/evaluation/metrics.py?,,Drafted by AI – needs human verification
+What sample rate and array format is raw audio decoded into in Step 1 of the pipeline?,,Drafted by AI – needs human verification
+Which Whisper model size is selected by default for speech recognition and why?,,Drafted by AI – needs human verification
+What makes up the 61-dimensional acoustic feature vector used for speaker diarization?,,Drafted by AI – needs human verification
+How are speaker feature vectors normalized before clustering?,,Drafted by AI – needs human verification
+How is Google Gemini 1.5 Flash integrated when a user supplies an API key?,,Drafted by AI – needs human verification
+What does Flesch Reading Ease measure and what does its numerical score indicate?,,Drafted by AI – needs human verification
+Why does Brevora still include TextRank in 2026 instead of relying only on an LLM?,,Drafted by AI – needs human verification
+What are the five tiers of Brevora's large-scale production architecture?,,Drafted by AI – needs human verification
+Why is the dot product scaled by the square root of the projection dimension in attention?,,Drafted by AI – needs human verification
+How is the student summarization model distilled from the teacher model and what composite loss is used?,,Drafted by AI – needs human verification
+What problem did raw conversational filler cause during testing in the Amazon LP story?,,Drafted by AI – needs human verification
+Which component handles audio preprocessing and resampling in the pipeline?,,Drafted by AI – needs human verification
+How does Brevora decide speaker gender from pitch values?,,Drafted by AI – needs human verification
+How are action items extracted without calling a cloud LLM?,,Drafted by AI – needs human verification
+What guarantees PageRank power iteration converges to a unique stationary distribution?,,Drafted by AI – needs human verification
+What privacy regulations or compliance concerns motivate Brevora's local-first design?,,Drafted by AI – needs human verification
+What future upgrades are suggested for multilingual summarization and crowded-room diarization?,,Drafted by AI – needs human verification
+How is the Brevora pipeline verified through automated tests?,,Drafted by AI – needs human verification
