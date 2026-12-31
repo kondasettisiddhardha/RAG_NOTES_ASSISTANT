@@ -370,3 +370,40 @@ def test_lazy_embeddings_deferred_until_embed_call(tmp_path, monkeypatch):
     # Querying triggers lazy embedding lookup
     kb_reopen.searcher.search("lazy embedding", mode="sim", k=1)
     assert calls["n"] >= 1
+
+
+def test_retrieve_returns_empty_when_below_relevance_threshold(tmp_path, monkeypatch):
+    txt = tmp_path / "notes.txt"
+    txt.write_text("FAISS vector search and BM25 hybrid retrieval.", encoding="utf-8")
+    kb = RAG.KnowledgeBase(tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False)
+    kb.add_file(txt)
+
+    # Set a strict vector distance threshold that an unrelated query exceeds
+    monkeypatch.setattr(RAG, "MAX_VECTOR_DISTANCE", 0.5)
+    assert RAG.retrieve(kb, "chocolate birthday cake recipe", mode="sim") == []
+
+
+def test_answer_and_stream_skip_llm_when_no_relevant_chunks(tmp_path, monkeypatch):
+    txt = tmp_path / "notes.txt"
+    txt.write_text("FAISS vector search and BM25 hybrid retrieval.", encoding="utf-8")
+    kb = RAG.KnowledgeBase(tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False)
+    kb.add_file(txt)
+
+    llm_calls = {"n": 0}
+
+    def fail_if_called(name):
+        llm_calls["n"] += 1
+        raise AssertionError("LLM should not be called when nothing relevant is retrieved")
+
+    monkeypatch.setattr(RAG, "MAX_VECTOR_DISTANCE", 0.5)
+    monkeypatch.setattr(RAG, "get_llm", fail_if_called)
+
+    text, docs = RAG.answer(kb, "chocolate birthday cake recipe", mode="sim")
+    assert RAG.is_not_found(text)
+    assert docs == []
+    assert llm_calls["n"] == 0
+
+    gen, sdocs = RAG.answer_stream(kb, "chocolate birthday cake recipe", mode="sim")
+    assert RAG.is_not_found("".join(gen))
+    assert sdocs == []
+    assert llm_calls["n"] == 0

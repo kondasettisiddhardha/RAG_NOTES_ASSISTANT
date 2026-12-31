@@ -82,6 +82,7 @@ def reset_rag_state(monkeypatch):
     monkeypatch.setattr(RAG, "LLM_MODELS", ["m1", "m2"])
     monkeypatch.setattr(RAG, "LLM_PROVIDER", "groq")
     monkeypatch.setattr(RAG, "MAX_CONTEXT_CHARS", 0)
+    monkeypatch.setattr(RAG, "MAX_VECTOR_DISTANCE", 0.0)
     try:
         from streamlit.components.v2.component_manager import BidiComponentManager
 

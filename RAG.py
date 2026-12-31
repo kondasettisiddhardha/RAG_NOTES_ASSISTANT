@@ -66,6 +66,11 @@ EXPAND_TOP_N = 3
 EMBED_BATCH = 16
 # Free tier allows ~30,000 embedding tokens per minute; stay safely below it.
 EMBED_TOKENS_PER_MIN = int(os.environ.get("EMBED_TOKENS_PER_MIN", 22000))
+# Reject out-of-domain queries whose closest FAISS L2^2 distance exceeds this cutoff (0 disables).
+# Measured with BAAI/bge-small-en-v1.5 on BREVORA_COMPLETE_PROJECT_GUIDE.pdf:
+# answerables 0.406-0.788 (n=26) vs. out-of-domain irrelevant queries 1.072-1.096 (n=3).
+MAX_VECTOR_DISTANCE = float(os.environ.get("MAX_VECTOR_DISTANCE", 0.95))
+NOT_FOUND_TEXT = "Not found in your documents."
 
 MODES = ("sim", "mmr", "hybrid", "rerank")
 SUPPORTED_TYPES = ["pdf", "docx", "pptx", "txt", "md"]
@@ -776,6 +781,15 @@ def retrieve(kb, query, mode=DEFAULT_MODE, history=None, k=TOP_K, expand=True, m
     if searcher is None:
         return []
     q = _retrieval_query(query, history)
+    if MAX_VECTOR_DISTANCE > 0:
+        top = searcher.vector.similarity_search_with_score_by_vector(searcher.embed(q), k=1)
+        if not top or float(top[0][1]) > MAX_VECTOR_DISTANCE:
+            logger.info(
+                "Query rejected by relevance threshold (top_dist=%.3f > %.3f)",
+                float(top[0][1]) if top else -1.0,
+                MAX_VECTOR_DISTANCE,
+            )
+            return []
     try:
         docs = searcher.search(q, mode=mode, k=k)
     except RuntimeError:  # rerank without sentence-transformers: fall back quietly
@@ -815,6 +829,8 @@ def _shrinking_stream(build_fn):
     """Settle model fallback and 413 shrinking before returning (generator, final_docs)."""
     for i, (cap, use_history, mt) in enumerate(_SHRINK_ATTEMPTS):
         prompt, docs = build_fn(cap, use_history)
+        if prompt is None:
+            return iter((NOT_FOUND_TEXT,)), []
         gen = stream_llm(prompt, max_tokens=mt)
         try:
             first = next(gen)
@@ -838,6 +854,8 @@ def answer(kb, query, mode=DEFAULT_MODE, history=None):
     def run(cap, use_history, mt):
         h = history if use_history else None
         docs = retrieve(kb, query, mode, h, max_chars=cap)
+        if not docs:
+            return NOT_FOUND_TEXT, []
         return call_llm(ask_prompt(query, docs, h), max_tokens=mt), docs
 
     text, docs = _shrinking(run)
@@ -855,6 +873,8 @@ def answer_stream(kb, query, mode=DEFAULT_MODE, history=None, retry=False, k=TOP
     def build(cap, use_history):
         h = history if use_history else None
         docs = retrieve(kb, query, mode, h, k=k, max_chars=cap)
+        if not docs:
+            return None, []
         return ask_prompt(query, docs, h, retry=retry), docs
 
     return _shrinking_stream(build)
@@ -878,6 +898,8 @@ def summarize(kb, topic, mode=DEFAULT_MODE):
 
     def run(cap, use_history, mt):
         docs = retrieve(kb, topic, mode, k=10, max_chars=cap)
+        if not docs:
+            return NOT_FOUND_TEXT, []
         return call_llm(summarize_prompt(topic, docs), max_tokens=mt), docs
 
     return _shrinking(run)
@@ -889,6 +911,8 @@ def summarize_stream(kb, topic, mode=DEFAULT_MODE):
 
     def build(cap, use_history):
         docs = retrieve(kb, topic, mode, k=10, max_chars=cap)
+        if not docs:
+            return None, []
         return summarize_prompt(topic, docs), docs
 
     return _shrinking_stream(build)
@@ -926,6 +950,8 @@ def make_quiz(kb, topic, mode=DEFAULT_MODE, n=5):
 
     def run(cap, use_history, mt):
         docs = retrieve(kb, topic, mode, k=8, max_chars=cap)
+        if not docs:
+            return NOT_FOUND_TEXT, []
         prompt = (
             f"Create {n} multiple-choice questions to test understanding of: {topic}\n"
             "Use only the context. Each question needs 4 options with exactly one correct. "
