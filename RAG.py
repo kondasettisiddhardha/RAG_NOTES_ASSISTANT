@@ -22,7 +22,6 @@ import tomllib
 from pathlib import Path
 
 from dotenv import load_dotenv
-from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -30,7 +29,40 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 load_dotenv()
 
+_SECRET_PATTERNS = re.compile(
+    r"(?:gsk_[A-Za-z0-9]+|AIza[0-9A-Za-z_-]+|sk-[A-Za-z0-9_-]+|Bearer\s+\S+)"
+)
+
+
+def _redact_secrets(msg):
+    return _SECRET_PATTERNS.sub("[REDACTED]", str(msg))
+
+
+class _SecretRedactingFilter(logging.Filter):
+    """Ensure API keys and bearer tokens never appear in emitted log messages."""
+
+    def filter(self, record):
+        if isinstance(record.msg, str):
+            record.msg = _redact_secrets(record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: _redact_secrets(v) if isinstance(v, str) else v for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    _redact_secrets(a) if isinstance(a, str) else a for a in record.args
+                )
+        return True
+
+
+def install_secret_filter(target_logger):
+    if not any(isinstance(f, _SecretRedactingFilter) for f in target_logger.filters):
+        target_logger.addFilter(_SecretRedactingFilter())
+
+
 logger = logging.getLogger(__name__)
+install_secret_filter(logger)
 
 def _load_version():
     pyproject = Path(__file__).resolve().parent / "pyproject.toml"
@@ -61,17 +93,20 @@ LLM_MODEL = LLM_MODELS[0]
 EMBED_PROVIDER = os.environ.get(
     "EMBED_PROVIDER", "local" if LLM_PROVIDER == "groq" else "gemini"
 ).lower()  # local | gemini
-EMBED_MODEL = "gemini-embedding-001"
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "gemini-embedding-001")
 LOCAL_EMBED_MODEL = os.environ.get("LOCAL_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 EMBED_ID = f"gemini:{EMBED_MODEL}" if EMBED_PROVIDER == "gemini" else f"local:{LOCAL_EMBED_MODEL}"
-QUERY_PREFIX = "Represent this sentence for searching relevant passages: "  # bge models
+QUERY_PREFIX = os.environ.get(
+    "QUERY_PREFIX", "Represent this sentence for searching relevant passages: "
+)  # bge models
 # Groq's free tier allows few tokens per minute, so cap the context sent per question.
 MAX_CONTEXT_CHARS = int(os.environ.get("MAX_CONTEXT_CHARS", 9000 if LLM_PROVIDER == "groq" else 0))
-RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-TOP_K = 6
+RERANK_MODEL = os.environ.get("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+TOP_K = int(os.environ.get("TOP_K", 6))
 EXPAND_NEIGHBORS = os.environ.get("EXPAND_NEIGHBORS", "1") == "1"
-EXPAND_TOP_N = 3
-EMBED_BATCH = 16
+EXPAND_TOP_N = int(os.environ.get("EXPAND_TOP_N", 3))
+EMBED_BATCH = int(os.environ.get("EMBED_BATCH", 16))
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", 25))
 # Free tier allows ~30,000 embedding tokens per minute; stay safely below it.
 EMBED_TOKENS_PER_MIN = int(os.environ.get("EMBED_TOKENS_PER_MIN", 22000))
 # Reject out-of-domain queries whose closest FAISS L2^2 distance exceeds this cutoff (0 disables).
@@ -105,9 +140,27 @@ class LocalEmbeddings(Embeddings):
         return self.model.encode(self.prefix + text, normalize_embeddings=True).tolist()
 
 
+def validate_config(require_llm=True, require_embed=True):
+    """Fail fast with a clear message when a required provider API key is missing."""
+    missing = []
+    if require_llm and LLM_PROVIDER == "groq" and not os.environ.get("GROQ_API_KEY"):
+        missing.append("GROQ_API_KEY")
+    if (
+        (require_llm and LLM_PROVIDER == "gemini")
+        or (require_embed and EMBED_PROVIDER == "gemini")
+    ) and not os.environ.get("GEMINI_API_KEY"):
+        missing.append("GEMINI_API_KEY")
+    if missing:
+        keys = ", ".join(missing)
+        raise RuntimeError(
+            f"Missing required environment variable(s): {keys}. Copy .env.example to .env and set them."
+        )
+
+
 def make_embeddings():
     if EMBED_PROVIDER == "local":
         return LocalEmbeddings()
+    validate_config(require_llm=False, require_embed=True)
     from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
     return GoogleGenerativeAIEmbeddings(model=EMBED_MODEL)
@@ -156,6 +209,17 @@ def _doc(text, name, index, label):
     )
 
 
+def validate_upload(name, size_bytes, data_head=None):
+    """Reject unsupported extensions, oversized uploads, and non-PDF files disguised as .pdf."""
+    ext = Path(name).suffix.lower().lstrip(".")
+    if ext not in SUPPORTED_TYPES:
+        raise ValueError(f"Unsupported file type: .{ext}")
+    if MAX_UPLOAD_MB > 0 and size_bytes > MAX_UPLOAD_MB * 1024 * 1024:
+        raise ValueError(f"'{name}' exceeds the {MAX_UPLOAD_MB} MB upload size limit.")
+    if ext == "pdf" and data_head is not None and not data_head.startswith(b"%PDF-"):
+        raise ValueError(f"Invalid PDF file '{name}': missing %PDF- header.")
+
+
 def load_file(path):
     """Return a list of Documents (one per page / slide / part) with a citation label."""
     path = Path(path)
@@ -163,9 +227,29 @@ def load_file(path):
     docs = []
 
     if ext == "pdf":
-        for i, d in enumerate(PyPDFLoader(str(path)).load()):
-            if d.page_content.strip():
-                docs.append(_doc(d.page_content.strip(), name, i, f"p.{i + 1}"))
+        with path.open("rb") as fh:
+            head = fh.read(5)
+        validate_upload(name, path.stat().st_size, head)
+        from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
+
+        try:
+            reader = PdfReader(str(path))
+            if reader.is_encrypted:
+                raise ValueError(
+                    f"'{name}' is encrypted or password-protected. Please unlock it and try again."
+                )
+            for i, page in enumerate(reader.pages):
+                text = (page.extract_text() or "").strip()
+                if text:
+                    docs.append(_doc(text, name, i, f"p.{i + 1}"))
+        except ValueError:
+            raise
+        except (PdfReadError, OSError, KeyError, TypeError) as e:
+            logger.warning("Failed to parse PDF %s (%s)", name, type(e).__name__)
+            raise ValueError(
+                f"Could not read '{name}': the PDF appears corrupted or malformed."
+            ) from e
     elif ext == "pptx":
         from pptx import Presentation
 
@@ -527,6 +611,7 @@ _llms = {}
 
 def get_llm(name):
     if name not in _llms:
+        validate_config(require_llm=True, require_embed=False)
         if LLM_PROVIDER == "groq":
             from langchain_groq import ChatGroq
 
@@ -632,15 +717,6 @@ def _retry_seconds(msg):
 
 
 _dead_models = set()  # models that do not exist / are not allowed for this key
-
-
-_SECRET_PATTERNS = re.compile(
-    r"(?:gsk_[A-Za-z0-9]+|AIza[0-9A-Za-z_-]+|sk-[A-Za-z0-9_-]+|Bearer\s+\S+)"
-)
-
-
-def _redact_secrets(msg):
-    return _SECRET_PATTERNS.sub("[REDACTED]", msg)
 
 
 def _short_error(msg):

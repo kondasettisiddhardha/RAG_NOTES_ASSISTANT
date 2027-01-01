@@ -432,3 +432,148 @@ def test_knowledge_base_refuses_pickle_index_outside_data_dir(tmp_path, monkeypa
     monkeypatch.setenv("NOTES_DATA_DIR", str(trusted_dir))
     with pytest.raises(ValueError, match="outside trusted data directory"):
         RAG.KnowledgeBase(outside_dir, embeddings=FakeEmbeddings(), embed_id="fake:v1", rate_limited=False)
+
+
+def _write_blank_pdf(path):
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offs = []
+    for o in objs:
+        offs.append(len(pdf))
+        pdf.extend(o)
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+    for off in offs:
+        pdf.extend(f"{off:010d} 00000 n \n".encode())
+    pdf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    path.write_bytes(bytes(pdf))
+
+
+def test_pdf_validation_header_corrupt_encrypted_scanned_and_size(tmp_path, monkeypatch):
+    # Fake PDF missing %PDF- magic header
+    fake_pdf = tmp_path / "fake.pdf"
+    fake_pdf.write_text("definitely not a pdf", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing %PDF- header"):
+        RAG.load_file(fake_pdf)
+
+    # Corrupted PDF with valid %PDF- prefix
+    corrupt_pdf = tmp_path / "corrupt.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-1.4\n\x00\xffbroken content")
+    with pytest.raises(ValueError, match="corrupted or malformed"):
+        RAG.load_file(corrupt_pdf)
+
+    # Scanned/blank PDF with no extractable text
+    blank_pdf = tmp_path / "scanned.pdf"
+    _write_blank_pdf(blank_pdf)
+    with pytest.raises(ValueError, match="scanned PDF"):
+        RAG.load_file(blank_pdf)
+
+    # Encrypted PDF
+    import pypdf
+
+    class FakeEncryptedReader:
+        is_encrypted = True
+
+        def __init__(self, _path):
+            pass
+
+    monkeypatch.setattr(pypdf, "PdfReader", FakeEncryptedReader)
+    enc_pdf = tmp_path / "encrypted.pdf"
+    enc_pdf.write_bytes(b"%PDF-1.4\nplaceholder")
+    with pytest.raises(ValueError, match="encrypted or password-protected"):
+        RAG.load_file(enc_pdf)
+
+    # Upload size limit enforced
+    monkeypatch.setattr(RAG, "MAX_UPLOAD_MB", 1)
+    with pytest.raises(ValueError, match="upload size limit"):
+        RAG.validate_upload("big.pdf", 2 * 1024 * 1024, b"%PDF-")
+
+
+def test_all_four_retrieval_modes_offline(tmp_path, monkeypatch):
+    doc = tmp_path / "topics.txt"
+    doc.write_text(
+        "\n\n".join(
+            [
+                "BM25 keyword matching excels at exact acronyms like KEDA and MFCC.",
+                "FAISS dense vectors capture semantic meaning for meeting summaries.",
+                "Reciprocal Rank Fusion combines vector and keyword rankings.",
+                "Cross-encoder reranking scores query and passage pairs jointly.",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", chunk_size=200, overlap=20,
+        rate_limited=False,
+    )
+    kb.add_file(doc)
+    s = kb.searcher
+
+    for mode in ("sim", "mmr", "hybrid"):
+        docs = s.search("BM25 KEDA acronyms", mode=mode, k=2)
+        assert len(docs) == 2
+
+    # Rerank mode tested offline with a fake scorer favoring the BM25/KEDA chunk
+    monkeypatch.setattr(
+        s,
+        "rerank_scores",
+        lambda q, cands: [10.0 if "KEDA" in d.page_content else -1.0 for d in cands],
+    )
+    reranked = s.search("BM25 KEDA acronyms", mode="rerank", k=2)
+    assert len(reranked) == 2
+    assert "KEDA" in reranked[0].page_content
+
+    with pytest.raises(ValueError, match="Unknown mode"):
+        s.search("anything", mode="bogus", k=1)
+
+
+def test_validate_config_fails_fast_when_keys_missing(monkeypatch):
+    monkeypatch.setattr(RAG, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(RAG, "EMBED_PROVIDER", "local")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        RAG.validate_config(require_llm=True, require_embed=True)
+
+    monkeypatch.setattr(RAG, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(RAG, "EMBED_PROVIDER", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        RAG.validate_config(require_llm=True, require_embed=True)
+
+
+def test_secret_redacting_log_filter():
+    import logging
+
+    rec = logging.LogRecord(
+        name="test",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="Failed with key gsk_abc123SECRET and arg %s",
+        args=("Bearer my-secret-token",),
+        exc_info=None,
+    )
+    flt = RAG._SecretRedactingFilter()
+    assert flt.filter(rec) is True
+    assert "gsk_abc123SECRET" not in rec.msg
+    assert "my-secret-token" not in rec.args[0]
+    assert "[REDACTED]" in rec.msg
+    assert "[REDACTED]" in rec.args[0]
+
+
+@pytest.mark.integration
+def test_optional_real_local_embedder_integration():
+    import os
+
+    if os.environ.get("RUN_INTEGRATION_TESTS") != "1":
+        pytest.skip("Set RUN_INTEGRATION_TESTS=1 to run the real local embedding integration test.")
+    if not RAG.rerank_available():
+        pytest.skip("sentence-transformers is not installed.")
+    emb = RAG.LocalEmbeddings()
+    vecs = emb.embed_documents(["hybrid search combines dense and sparse retrieval"])
+    assert len(vecs) == 1
+    assert len(vecs[0]) > 0

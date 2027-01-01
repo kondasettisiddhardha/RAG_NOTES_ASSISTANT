@@ -8,6 +8,7 @@ import chats
 import RAG
 
 logger = logging.getLogger(__name__)
+RAG.install_secret_filter(logger)
 
 st.set_page_config(
     page_title="Notes Assistant",
@@ -688,7 +689,15 @@ if value:
             messages.append({"role": "assistant", "kind": "note", "content": note})
             render_message(messages[-1], len(messages) - 1)
             continue
-        dest.write_bytes(up.getvalue())
+        raw_bytes = up.getvalue()
+        try:
+            RAG.validate_upload(safe_name, len(raw_bytes), raw_bytes[:5])
+        except ValueError as e:
+            note = f"Could not add **{up.name}**: {e}"
+            messages.append({"role": "assistant", "kind": "note", "content": note})
+            render_message(messages[-1], len(messages) - 1)
+            continue
+        dest.write_bytes(raw_bytes)
         wrote_file = True
         with st.status(f"Indexing {up.name}…", expanded=True) as status:
             bar = st.progress(0.0)
