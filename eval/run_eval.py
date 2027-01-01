@@ -229,7 +229,7 @@ def main():
                 rest = "".join(gen)
                 full_answer = (first_piece + rest).replace("\n", " ").replace("|", "\\|")
                 cited = sorted({RAG.loc(d) for d in RAG.cited_sources(first_piece + rest, docs)})
-                exp_str = "|".join(str(p) for p in sorted(expected))
+                exp_str = "\\|".join(str(p) for p in sorted(expected))
                 lines.append(
                     f"| {idx} | {q.replace('|', '\\|')} | {exp_str} | {', '.join(cited) or 'none'} | "
                     f"{ttfa:.2f} | {full_answer[:140]} | _pending review_ |"
