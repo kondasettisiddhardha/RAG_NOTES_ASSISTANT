@@ -7,6 +7,7 @@ Usage
 A question counts as found when a retrieved chunk contains one of its `must`
 phrases (lower-case match). Phrases were checked against the PDF text.
 """
+
 import argparse
 
 import RAG
@@ -14,7 +15,10 @@ import RAG
 # (question, [phrases any of which must appear in a retrieved chunk])
 TESTS = [
     ("How are the voice features scaled before the speaker clustering step?", ["standardscaler"]),
-    ("How does keeping several candidate sequences differ from always picking the top token?", ["beam search"]),
+    (
+        "How does keeping several candidate sequences differ from always picking the top token?",
+        ["beam search"],
+    ),
     ("How was the smaller summarization network trained from the larger one?", ["knowledge distillation"]),
     ("In the large-scale design, what keeps audio streaming from overwhelming the GPUs?", ["kafka"]),
     ("How many automated test cases does the project include?", ["7 test cases"]),
@@ -56,11 +60,20 @@ UNANSWERABLE = [
 # These catch answers that are cut in half by a chunk or page boundary.
 COVERAGE = [
     ("How does Brevora perform speaker diarization?", ["timestamp boundaries", "standardscaler", "kmeans"]),
-    ("How does Brevora extract action items without a cloud LLM?", ["modal commitments", "deadline extraction"]),
+    (
+        "How does Brevora extract action items without a cloud LLM?",
+        ["modal commitments", "deadline extraction"],
+    ),
     ("What are the limitations and future work of the project?", ["streaming", "ecapa", "mt5"]),
-    ("How does the sliding window handle meetings that are too long for the transformer?", ["450 words", "second-stage", "1024"]),
+    (
+        "How does the sliding window handle meetings that are too long for the transformer?",
+        ["450 words", "second-stage", "1024"],
+    ),
     ("Why is Brevora better for privacy than cloud meeting tools?", ["gdpr", "host cpu"]),
-    ("What does the large-scale production design use to handle streaming audio?", ["kafka", "silero", "triton"]),
+    (
+        "What does the large-scale production design use to handle streaming audio?",
+        ["kafka", "silero", "triton"],
+    ),
     ("How does Brevora decide a speaker's gender from pitch?", ["152.0", "bimodal"]),
     ("How is the project tested?", ["7 test cases", "sine wave"]),
 ]
@@ -118,8 +131,7 @@ def main():
 
     # ---- 1. compare retrieval modes at current chunk settings ----------------
     searcher = open_kb("brevora_index").searcher
-    print(f"Chunks in index: {len(searcher.docs)} "
-          f"| questions: {len(TESTS)}\n")
+    print(f"Chunks in index: {len(searcher.docs)} | questions: {len(TESTS)}\n")
     rows = []
     for mode in RAG.MODES:
         try:
@@ -133,10 +145,13 @@ def main():
 
     # ---- 2. unanswerable questions: can scores tell them apart? --------------
     print("\nTop vector distance (lower = closer). Answerable vs unanswerable:")
-    ans = [searcher.vector.similarity_search_with_score_by_vector(searcher.embed(q), k=1)[0][1]
-           for q, _ in TESTS]
-    una = [searcher.vector.similarity_search_with_score_by_vector(searcher.embed(q), k=1)[0][1]
-           for q in UNANSWERABLE]
+    ans = [
+        searcher.vector.similarity_search_with_score_by_vector(searcher.embed(q), k=1)[0][1] for q, _ in TESTS
+    ]
+    una = [
+        searcher.vector.similarity_search_with_score_by_vector(searcher.embed(q), k=1)[0][1]
+        for q in UNANSWERABLE
+    ]
     print(f"  answerable   : min {min(ans):.3f}  max {max(ans):.3f}")
     print(f"  unanswerable : min {min(una):.3f}  max {max(una):.3f}")
     if min(una) > max(ans):
@@ -146,9 +161,11 @@ def main():
 
     if "rerank" in dict(rows):
         print("\nCross-encoder top score (higher = more relevant):")
+
         def top_score(q):
             docs = searcher.search(q, mode="hybrid", k=20)
             return max(searcher.rerank_scores(q, docs))
+
         a2 = [top_score(q) for q, _ in TESTS]
         u2 = [top_score(q) for q in UNANSWERABLE]
         print(f"  answerable   : min {min(a2):.2f}  max {max(a2):.2f}")

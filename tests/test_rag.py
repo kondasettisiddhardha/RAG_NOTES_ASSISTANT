@@ -1,4 +1,5 @@
 """Unit tests for RAG.py (no network, no real API keys, no model downloads)."""
+
 import json
 
 import pytest
@@ -94,7 +95,11 @@ def test_chunk_metadata_preserved_and_expand_rules(tmp_path):
     fb.write_text("FileB chunk 0 " + ("b " * 350), encoding="utf-8")
 
     kb = RAG.KnowledgeBase(
-        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", chunk_size=500, overlap=50,
+        tmp_path / "idx",
+        embeddings=FakeEmbeddings(),
+        embed_id="fake:bow",
+        chunk_size=500,
+        overlap=50,
         rate_limited=False,
     )
     kb.add_file(fa)
@@ -144,7 +149,10 @@ def test_retrieval_query_followup_detection():
         {"role": "assistant", "content": "It uses MFCC features and KMeans."},
     ]
     assert RAG._retrieval_query("and why?", hist) == "How does Brevora perform diarization? and why?"
-    assert RAG._retrieval_query("explain it more", hist) == "How does Brevora perform diarization? explain it more"
+    assert (
+        RAG._retrieval_query("explain it more", hist)
+        == "How does Brevora perform diarization? explain it more"
+    )
     # Standalone short query should NOT be polluted by history
     assert RAG._retrieval_query("speaker diarization", hist) == "speaker diarization"
     # Long follow-up (>= 8 words) stays standalone
@@ -179,6 +187,7 @@ def test_call_llm_fallback_dead_skip_empty_and_429_wait(monkeypatch):
         if name == "empty":
             return FakeLLM(invoke_fn=lambda p, **kw: "<think>hidden</think>   ")
         if name == "flaky":
+
             def flaky(p, **kw):
                 attempts["flaky"] += 1
                 if attempts["flaky"] == 1:
@@ -218,11 +227,22 @@ def test_shrinking_retries_after_413():
 
 
 def test_parse_quiz_valid_and_malformed():
-    good = 'Here you go:\n```json\n' + json.dumps([
-        {"question": "Q1", "options": ["A", "B", "C", "D"], "answer_index": 2, "explanation": "Because C."},
-        {"question": "Bad index", "options": ["A", "B"], "answer_index": 9},
-        {"missing": "fields"},
-    ]) + "\n```"
+    good = (
+        "Here you go:\n```json\n"
+        + json.dumps(
+            [
+                {
+                    "question": "Q1",
+                    "options": ["A", "B", "C", "D"],
+                    "answer_index": 2,
+                    "explanation": "Because C.",
+                },
+                {"question": "Bad index", "options": ["A", "B"], "answer_index": 9},
+                {"missing": "fields"},
+            ]
+        )
+        + "\n```"
+    )
     parsed = RAG.parse_quiz(good)
     assert len(parsed) == 1
     assert parsed[0]["answer_index"] == 2
@@ -281,8 +301,12 @@ def test_knowledge_base_lifecycle_rollback_stale_and_rebuild(tmp_path, monkeypat
             return super().embed_documents(texts)
 
     kb_fail = RAG.KnowledgeBase(
-        tmp_path / "idx", embeddings=FailSecondBatch(), chunk_size=200, overlap=20,
-        embed_id="fake:v1", rate_limited=False,
+        tmp_path / "idx",
+        embeddings=FailSecondBatch(),
+        chunk_size=200,
+        overlap=20,
+        embed_id="fake:v1",
+        rate_limited=False,
     )
     with pytest.raises(RuntimeError, match="boom"):
         kb_fail.add_file(big_f)
@@ -335,7 +359,9 @@ def test_rerank_available_uses_find_spec_without_importing(monkeypatch):
     import sys
 
     monkeypatch.delitem(sys.modules, "sentence_transformers", raising=False)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "sentence_transformers" else None)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "sentence_transformers" else None
+    )
     assert RAG.rerank_available() is True
     assert "sentence_transformers" not in sys.modules
 
@@ -377,7 +403,9 @@ def test_lazy_embeddings_deferred_until_embed_call(tmp_path, monkeypatch):
 def test_retrieve_returns_empty_when_below_relevance_threshold(tmp_path, monkeypatch):
     txt = tmp_path / "notes.txt"
     txt.write_text("FAISS vector search and BM25 hybrid retrieval.", encoding="utf-8")
-    kb = RAG.KnowledgeBase(tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False)
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False
+    )
     kb.add_file(txt)
 
     # Set a strict vector distance threshold that an unrelated query exceeds
@@ -388,7 +416,9 @@ def test_retrieve_returns_empty_when_below_relevance_threshold(tmp_path, monkeyp
 def test_answer_and_stream_skip_llm_when_no_relevant_chunks(tmp_path, monkeypatch):
     txt = tmp_path / "notes.txt"
     txt.write_text("FAISS vector search and BM25 hybrid retrieval.", encoding="utf-8")
-    kb = RAG.KnowledgeBase(tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False)
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False
+    )
     kb.add_file(txt)
 
     llm_calls = {"n": 0}
@@ -507,7 +537,11 @@ def test_all_four_retrieval_modes_offline(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     kb = RAG.KnowledgeBase(
-        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", chunk_size=200, overlap=20,
+        tmp_path / "idx",
+        embeddings=FakeEmbeddings(),
+        embed_id="fake:bow",
+        chunk_size=200,
+        overlap=20,
         rate_limited=False,
     )
     kb.add_file(doc)

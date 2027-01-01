@@ -5,6 +5,7 @@ data/
   chats/<chat_id>/index/      that chat's vector index
   chats/<chat_id>/files/      copies of the files attached to that chat
 """
+
 import json
 import os
 import shutil
@@ -39,7 +40,11 @@ def save_all(chats):
 def create(chats, title="New chat"):
     cid = uuid.uuid4().hex[:10]
     chats[cid] = {
-        "id": cid, "title": title, "created": _now(), "updated": _now(), "messages": [],
+        "id": cid,
+        "title": title,
+        "created": _now(),
+        "updated": _now(),
+        "messages": [],
     }
     save_all(chats)
     return cid

@@ -11,6 +11,7 @@ Configuration is loaded from environment variables (see .env.example):
     CHUNK_OVERLAP, MAX_CONTEXT_CHARS, MAX_VECTOR_DISTANCE, EXPAND_NEIGHBORS,
     EMBED_TOKENS_PER_MIN, NOTES_DATA_DIR, PDF_PATH.
 """
+
 import importlib.util
 import itertools
 import json
@@ -29,9 +30,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 load_dotenv()
 
-_SECRET_PATTERNS = re.compile(
-    r"(?:gsk_[A-Za-z0-9]+|AIza[0-9A-Za-z_-]+|sk-[A-Za-z0-9_-]+|Bearer\s+\S+)"
-)
+_SECRET_PATTERNS = re.compile(r"(?:gsk_[A-Za-z0-9]+|AIza[0-9A-Za-z_-]+|sk-[A-Za-z0-9_-]+|Bearer\s+\S+)")
 
 
 def _redact_secrets(msg):
@@ -50,9 +49,7 @@ class _SecretRedactingFilter(logging.Filter):
                     k: _redact_secrets(v) if isinstance(v, str) else v for k, v in record.args.items()
                 }
             elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    _redact_secrets(a) if isinstance(a, str) else a for a in record.args
-                )
+                record.args = tuple(_redact_secrets(a) if isinstance(a, str) else a for a in record.args)
         return True
 
 
@@ -63,6 +60,7 @@ def install_secret_filter(target_logger):
 
 logger = logging.getLogger(__name__)
 install_secret_filter(logger)
+
 
 def _load_version():
     pyproject = Path(__file__).resolve().parent / "pyproject.toml"
@@ -146,8 +144,7 @@ def validate_config(require_llm=True, require_embed=True):
     if require_llm and LLM_PROVIDER == "groq" and not os.environ.get("GROQ_API_KEY"):
         missing.append("GROQ_API_KEY")
     if (
-        (require_llm and LLM_PROVIDER == "gemini")
-        or (require_embed and EMBED_PROVIDER == "gemini")
+        (require_llm and LLM_PROVIDER == "gemini") or (require_embed and EMBED_PROVIDER == "gemini")
     ) and not os.environ.get("GEMINI_API_KEY"):
         missing.append("GEMINI_API_KEY")
     if missing:
@@ -204,9 +201,7 @@ def _pseudo_pages(text, size=3000):
 
 
 def _doc(text, name, index, label):
-    return Document(
-        page_content=text, metadata={"source": name, "page": index, "label": label}
-    )
+    return Document(page_content=text, metadata={"source": name, "page": index, "label": label})
 
 
 def validate_upload(name, size_bytes, data_head=None):
@@ -247,16 +242,13 @@ def load_file(path):
             raise
         except (PdfReadError, OSError, KeyError, TypeError) as e:
             logger.warning("Failed to parse PDF %s (%s)", name, type(e).__name__)
-            raise ValueError(
-                f"Could not read '{name}': the PDF appears corrupted or malformed."
-            ) from e
+            raise ValueError(f"Could not read '{name}': the PDF appears corrupted or malformed.") from e
     elif ext == "pptx":
         from pptx import Presentation
 
         for i, slide in enumerate(Presentation(str(path)).slides):
             parts = [
-                s.text_frame.text for s in slide.shapes
-                if s.has_text_frame and s.text_frame.text.strip()
+                s.text_frame.text for s in slide.shapes if s.has_text_frame and s.text_frame.text.strip()
             ]
             if parts:
                 docs.append(_doc("\n".join(parts), name, i, f"slide {i + 1}"))
@@ -300,7 +292,7 @@ def _tokens(text):
 
 
 _TOC_LINE = re.compile(
-    r"(?:\.\s?){3,}\s*\d{1,4}\s*$"                                   # dot leaders ..... 12
+    r"(?:\.\s?){3,}\s*\d{1,4}\s*$"  # dot leaders ..... 12
     r"|^\s*(?:chapter|section|\d+(?:\.\d+)*)\b.{3,80}\s\d{1,3}\s*$",  # '1.2 Hardware Interface 12'
     re.IGNORECASE,
 )
@@ -369,9 +361,7 @@ class Searcher:
 
     def _hybrid(self, query, k, pool=20):
         """Reciprocal rank fusion of vector and BM25 rankings."""
-        vec = self.vector.similarity_search_by_vector(
-            self.embed(query), k=min(pool, len(self.docs))
-        )
+        vec = self.vector.similarity_search_by_vector(self.embed(query), k=min(pool, len(self.docs)))
         kw = self._bm25_top(query, pool)
         fused, by_key = {}, {}
         for ranking in (vec, kw):
@@ -429,9 +419,7 @@ class Searcher:
     def search(self, query, mode=DEFAULT_MODE, k=TOP_K):
         k = min(k, len(self.docs))
         if mode == "sim":
-            docs = self.vector.similarity_search_by_vector(
-                self.embed(query), k=min(k + 8, len(self.docs))
-            )
+            docs = self.vector.similarity_search_by_vector(self.embed(query), k=min(k + 8, len(self.docs)))
             return self._drop_toc(docs, k)
         if mode == "mmr":
             docs = self.vector.max_marginal_relevance_search_by_vector(
@@ -468,16 +456,21 @@ def _ensure_trusted_index_path(path):
 
 
 class KnowledgeBase:
-    def __init__(self, path, embeddings=None, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP,
-                 embed_id=None, rate_limited=None):
+    def __init__(
+        self,
+        path,
+        embeddings=None,
+        chunk_size=CHUNK_SIZE,
+        overlap=CHUNK_OVERLAP,
+        embed_id=None,
+        rate_limited=None,
+    ):
         self.path = Path(path)
         self._embeddings = embeddings
         self.embeddings = embeddings if embeddings is not None else _LazyEmbeddings()
         self.embed_id = embed_id or EMBED_ID
         self.rate_limited = (EMBED_PROVIDER == "gemini") if rate_limited is None else rate_limited
-        self.splitter = RecursiveCharacterTextSplitter(
-            chunk_size=chunk_size, chunk_overlap=overlap
-        )
+        self.splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=overlap)
         self.vector = None
         self.stale = False  # True: index was built with a different embedding model
         self._searcher = None
@@ -514,9 +507,7 @@ class KnowledgeBase:
     def chunk_count(self, name=None):
         if self.vector is None:
             return 0
-        return sum(
-            1 for d in self.vector.docstore._dict.values() if name is None or src(d) == name
-        )
+        return sum(1 for d in self.vector.docstore._dict.values() if name is None or src(d) == name)
 
     @property
     def searcher(self):
@@ -565,7 +556,7 @@ class KnowledgeBase:
             raise ValueError(f"'{name}' is already attached to this chat.")
         try:
             for i in range(0, len(chunks), EMBED_BATCH):
-                self._add_batch(chunks[i:i + EMBED_BATCH], on_wait)
+                self._add_batch(chunks[i : i + EMBED_BATCH], on_wait)
                 if progress:
                     progress(min(i + EMBED_BATCH, len(chunks)), len(chunks))
         except Exception:
@@ -616,7 +607,8 @@ def get_llm(name):
             from langchain_groq import ChatGroq
 
             _llms[name] = ChatGroq(
-                model=name, temperature=0.2,
+                model=name,
+                temperature=0.2,
                 max_tokens=int(os.environ.get("GROQ_MAX_TOKENS", 3000)),
             )
         else:
@@ -677,7 +669,7 @@ class _ThinkFilter:
                 if idx != -1:
                     if idx:
                         out.append(self.buf[:idx])
-                    self.buf = self.buf[idx + len(self._OPEN):]
+                    self.buf = self.buf[idx + len(self._OPEN) :]
                     self.in_think = True
                     continue
                 keep = self._prefix_len(self.buf, self._OPEN)
@@ -688,11 +680,11 @@ class _ThinkFilter:
                 break
             idx = self.buf.find(self._CLOSE)
             if idx != -1:
-                self.buf = self.buf[idx + len(self._CLOSE):]
+                self.buf = self.buf[idx + len(self._CLOSE) :]
                 self.in_think = False
                 continue
             keep = self._prefix_len(self.buf, self._CLOSE)
-            self.buf = self.buf[len(self.buf) - keep:] if keep else ""
+            self.buf = self.buf[len(self.buf) - keep :] if keep else ""
             break
         return "".join(out)
 
@@ -830,7 +822,7 @@ def format_context(docs):
 
 
 def _history_text(history, turns=2):
-    msgs = [m for m in (history or []) if m.get("kind", "text") == "text"][-turns * 2:]
+    msgs = [m for m in (history or []) if m.get("kind", "text") == "text"][-turns * 2 :]
     return "\n".join(f"{m['role'].title()}: {m['content'][:600]}" for m in msgs)
 
 
@@ -863,8 +855,11 @@ def ask_prompt(query, docs, history=None, retry=False):
         "state what is missing. A table of contents or list of figures is not an answer. "
         "Reply exactly 'Not found in your documents.' only when the context contains "
         "nothing relevant to the question."
-        + (" This is a second attempt with a wider context: read all of it carefully before "
-           "giving up." if retry else "")
+        + (
+            " This is a second attempt with a wider context: read all of it carefully before giving up."
+            if retry
+            else ""
+        )
         + "\n\n"
         + (f"Conversation so far:\n{convo}\n\n" if convo else "")
         + f"Context:\n{format_context(docs)}\n\nQuestion: {query}"
@@ -969,6 +964,7 @@ def answer(kb, query, mode=DEFAULT_MODE, history=None):
 
 def answer_stream(kb, query, mode=DEFAULT_MODE, history=None, retry=False, k=TOP_K):
     """Retrieve and prime streaming answer; returns (text_generator, final_docs)."""
+
     def build(cap, use_history):
         h = history if use_history else None
         docs = retrieve(kb, query, mode, h, k=k, max_chars=cap)
@@ -1023,7 +1019,7 @@ def parse_quiz(text):
     if a == -1 or b == -1:
         return None
     try:
-        data = json.loads(t[a:b + 1])
+        data = json.loads(t[a : b + 1])
     except json.JSONDecodeError:
         return None
     out = []
@@ -1032,12 +1028,14 @@ def parse_quiz(text):
             opts = [str(o) for o in it["options"]]
             ai = int(it["answer_index"])
             if len(opts) >= 2 and 0 <= ai < len(opts):
-                out.append({
-                    "question": str(it["question"]),
-                    "options": opts,
-                    "answer_index": ai,
-                    "explanation": str(it.get("explanation", "")),
-                })
+                out.append(
+                    {
+                        "question": str(it["question"]),
+                        "options": opts,
+                        "answer_index": ai,
+                        "explanation": str(it.get("explanation", "")),
+                    }
+                )
         except (KeyError, TypeError, ValueError):
             continue
     return out or None
@@ -1073,9 +1071,9 @@ def cited_sources(text, docs):
     """Chunks whose file + page label appear in the answer (falls back to all)."""
     low = text.lower()
     hit = [
-        d for d in docs
-        if src(d).lower() in low
-        and re.search(rf"(?<![\w.]){re.escape(loc(d).lower())}(?!\d)", low)
+        d
+        for d in docs
+        if src(d).lower() in low and re.search(rf"(?<![\w.]){re.escape(loc(d).lower())}(?!\d)", low)
     ]
     return hit or docs
 

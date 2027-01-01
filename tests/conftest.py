@@ -1,4 +1,5 @@
 """Shared test doubles (no network, no API keys, no model downloads)."""
+
 import hashlib
 import math
 import os
@@ -58,10 +59,7 @@ class FakeLLM:
         if self._invoke_fn:
             res = self._invoke_fn(prompt, **kwargs)
             return res if hasattr(res, "content") else SimpleNamespace(content=res)
-        text = "".join(
-            c.content if hasattr(c, "content") else str(c)
-            for c in self.stream(prompt, **kwargs)
-        )
+        text = "".join(c.content if hasattr(c, "content") else str(c) for c in self.stream(prompt, **kwargs))
         return SimpleNamespace(content=text)
 
     def stream(self, prompt, **kwargs):

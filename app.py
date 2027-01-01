@@ -55,17 +55,17 @@ def theme_css(mode_name):
     return f"""
 <style>
 :root {{
-  --na-bg: {t['bg']};
-  --na-surface: {t['surface']};
-  --na-sidebar: {t['sidebar']};
-  --na-text: {t['text']};
-  --na-muted: {t['muted']};
-  --na-border: {t['border']};
-  --na-accent: {t['accent']};
-  --na-accent-text: {t['accent_text']};
-  --na-input: {t['input_bg']};
-  --na-code: {t['code_bg']};
-  --na-hover: {t['hover']};
+  --na-bg: {t["bg"]};
+  --na-surface: {t["surface"]};
+  --na-sidebar: {t["sidebar"]};
+  --na-text: {t["text"]};
+  --na-muted: {t["muted"]};
+  --na-border: {t["border"]};
+  --na-accent: {t["accent"]};
+  --na-accent-text: {t["accent_text"]};
+  --na-input: {t["input_bg"]};
+  --na-code: {t["code_bg"]};
+  --na-hover: {t["hover"]};
 }}
 .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"], header[data-testid="stHeader"] {{
   background-color: var(--na-bg) !important;
@@ -304,15 +304,20 @@ files = kb.files() if kb is not None else []
 # ----------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("### :material/menu_book: Notes Assistant")
-    theme_mode = st.segmented_control(
-        "Appearance",
-        options=["Dark", "Light"],
-        default="Dark",
-        key="theme_mode",
-        format_func=lambda opt: f":material/dark_mode: {opt}" if opt == "Dark" else f":material/light_mode: {opt}",
-        label_visibility="collapsed",
-        width="stretch",
-    ) or "Dark"
+    theme_mode = (
+        st.segmented_control(
+            "Appearance",
+            options=["Dark", "Light"],
+            default="Dark",
+            key="theme_mode",
+            format_func=lambda opt: (
+                f":material/dark_mode: {opt}" if opt == "Dark" else f":material/light_mode: {opt}"
+            ),
+            label_visibility="collapsed",
+            width="stretch",
+        )
+        or "Dark"
+    )
 
     st.button(
         "New chat",
@@ -393,7 +398,9 @@ with st.sidebar:
 
 st.html(theme_css(theme_mode))
 
-if kb is not None and kb.stale:  # index was built with a different embedding model (e.g. after Gemini -> Groq)
+if (
+    kb is not None and kb.stale
+):  # index was built with a different embedding model (e.g. after Gemini -> Groq)
     with st.status("Re-indexing this chat's files for the new embedding model…", expanded=True) as s:
         bar = st.progress(0)
         results = kb.rebuild(
@@ -485,7 +492,8 @@ def render_quiz(m, idx):
                 st.error(f"Not quite. Answer: {q['options'][q['answer_index']]}. {q['explanation']}")
     if done == len(m["quiz"]):
         right = sum(
-            1 for i, q in enumerate(m["quiz"])
+            1
+            for i, q in enumerate(m["quiz"])
             if st.session_state.get(f"quiz_{cid}_{idx}_{i}") == q["options"][q["answer_index"]]
         )
         st.markdown(f"### Score: {right} / {len(m['quiz'])}")

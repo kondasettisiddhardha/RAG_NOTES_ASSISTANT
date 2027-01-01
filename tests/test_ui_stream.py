@@ -1,4 +1,5 @@
 """UI smoke tests using streamlit.testing.v1.AppTest (no network, fake LLM & embeddings)."""
+
 import json
 from types import SimpleNamespace
 
@@ -30,7 +31,9 @@ def isolated_app(tmp_path, monkeypatch):
     st.cache_resource.clear()
 
 
-def _seed_chat_with_file(data_dir, filename="notes.txt", text="Brevora uses FAISS and BM25 for hybrid search."):
+def _seed_chat_with_file(
+    data_dir, filename="notes.txt", text="Brevora uses FAISS and BM25 for hybrid search."
+):
     all_chats = {}
     cid = chats.create(all_chats, title="Test Chat")
     fdir = chats.files_dir(cid)
@@ -75,9 +78,11 @@ def test_ui_attach_file_and_ask_with_xss_escape_and_error_handling(isolated_app,
         name="demo.txt",
         getvalue=lambda: b"Hybrid retrieval combines vector search and BM25.",
     )
-    submissions = iter([
-        SimpleNamespace(text="What is <script>alert(1)</script> hybrid retrieval?", files=[fake_upload]),
-    ])
+    submissions = iter(
+        [
+            SimpleNamespace(text="What is <script>alert(1)</script> hybrid retrieval?", files=[fake_upload]),
+        ]
+    )
     orig_chat_input = st.chat_input
 
     def fake_chat_input(*args, **kwargs):
@@ -86,8 +91,11 @@ def test_ui_attach_file_and_ask_with_xss_escape_and_error_handling(isolated_app,
 
     monkeypatch.setattr(st, "chat_input", fake_chat_input)
     monkeypatch.setattr(
-        RAG, "get_llm",
-        lambda name: FakeLLM(stream_fn=lambda p, **kw: ["Hybrid combines ", "vectors and BM25 [demo.txt part 1]."]),
+        RAG,
+        "get_llm",
+        lambda name: FakeLLM(
+            stream_fn=lambda p, **kw: ["Hybrid combines ", "vectors and BM25 [demo.txt part 1]."]
+        ),
     )
     monkeypatch.setattr(RAG, "LLM_MODELS", ["m1"])
 
@@ -118,14 +126,16 @@ def test_ui_streaming_ask_followup_summarize_quiz_and_remove(isolated_app, monke
 
     def stream_fn(prompt, **kwargs):
         if "multiple-choice questions" in prompt:
-            yield json.dumps([
-                {
-                    "question": "What does Brevora use?",
-                    "options": ["FAISS and BM25", "SQL", "Redis", "None"],
-                    "answer_index": 0,
-                    "explanation": "It uses FAISS and BM25 [notes.txt part 1].",
-                }
-            ])
+            yield json.dumps(
+                [
+                    {
+                        "question": "What does Brevora use?",
+                        "options": ["FAISS and BM25", "SQL", "Redis", "None"],
+                        "answer_index": 0,
+                        "explanation": "It uses FAISS and BM25 [notes.txt part 1].",
+                    }
+                ]
+            )
         elif "Write a concise, well-structured summary" in prompt:
             yield "Summary: "
             yield "Hybrid search with FAISS [notes.txt part 1]."
@@ -296,9 +306,7 @@ def test_ui_long_history_collapsed_and_targeted_cache_eviction(isolated_app, mon
 
 
 def test_ui_duplicate_upload_preserves_original_file(isolated_app, monkeypatch):
-    cid, doc_path = _seed_chat_with_file(
-        isolated_app, filename="demo.txt", text="ORIGINAL CONTENT FOR DEMO"
-    )
+    cid, doc_path = _seed_chat_with_file(isolated_app, filename="demo.txt", text="ORIGINAL CONTENT FOR DEMO")
     assert doc_path.exists()
     original_bytes = doc_path.read_bytes()
 
@@ -322,4 +330,3 @@ def test_ui_duplicate_upload_preserves_original_file(isolated_app, monkeypatch):
     assert any("already attached" in m["content"].lower() for m in saved)
     assert doc_path.exists(), "Original stored file was deleted on duplicate upload!"
     assert doc_path.read_bytes() == original_bytes, "Original stored file was overwritten!"
-
