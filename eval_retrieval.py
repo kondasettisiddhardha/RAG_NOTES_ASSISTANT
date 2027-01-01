@@ -123,25 +123,69 @@ def print_table(rows):
         print(f"{name:<22}" + "".join(f"{r[c]:>9.2f}" for c in cols))
 
 
+def parse_chunk_sizes(raw):
+    """Parse and validate comma-separated positive chunk sizes."""
+    if not raw.strip():
+        return []
+    sizes = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError(f"Empty chunk size entry in {raw!r}; use e.g. '600,1000,1500'.")
+        try:
+            size = int(token)
+        except ValueError as e:
+            raise ValueError(f"Invalid chunk size {token!r}; must be a positive integer.") from e
+        if size <= 0:
+            raise ValueError(f"Invalid chunk size {size}; must be > 0.")
+        sizes.append(size)
+    return sizes
+
+
+def top_rerank_score(searcher, query):
+    """Return the highest cross-encoder score for query, or None if no candidates/scores exist."""
+    docs = searcher.search(query, mode="hybrid", k=20)
+    if not docs:
+        return None
+    scores = searcher.rerank_scores(query, docs)
+    return max(scores) if scores else None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chunks", default="", help="comma list of chunk sizes, e.g. 600,1000,1500")
     ap.add_argument("--verbose", action="store_true", help="show questions not ranked first")
     args = ap.parse_args()
 
+    try:
+        sizes = parse_chunk_sizes(args.chunks)
+    except ValueError as e:
+        raise SystemExit(f"Argument error: {e}") from e
+
     # ---- 1. compare retrieval modes at current chunk settings ----------------
     searcher = open_kb("brevora_index").searcher
+    if searcher is None or not searcher.docs:
+        raise SystemExit("Index is empty; add documents before running eval_retrieval.py.")
     print(f"Chunks in index: {len(searcher.docs)} | questions: {len(TESTS)}\n")
     rows = []
+    skipped = []
     for mode in RAG.MODES:
         try:
             if args.verbose:
                 print(f"[{mode}]")
             rows.append((mode, evaluate(searcher, mode, args.verbose)))
-        except RuntimeError as e:  # e.g. sentence-transformers not installed
-            print(f"Skipping {mode}: {e}")
+        except Exception as e:  # noqa: BLE001
+            reason = f"{type(e).__name__}: {e}"
+            print(f"Skipping {mode}: {reason}")
+            skipped.append((mode, reason))
+    if not rows:
+        raise SystemExit("All retrieval modes failed: " + "; ".join(f"{m} ({r})" for m, r in skipped))
     print()
     print_table(rows)
+    if skipped:
+        print("\nWARNING: Incomplete benchmark — skipped mode(s):")
+        for mode, reason in skipped:
+            print(f"  - {mode}: {reason}")
 
     # ---- 2. unanswerable questions: can scores tell them apart? --------------
     print("\nTop vector distance (lower = closer). Answerable vs unanswerable:")
@@ -161,19 +205,17 @@ def main():
 
     if "rerank" in dict(rows):
         print("\nCross-encoder top score (higher = more relevant):")
-
-        def top_score(q):
-            docs = searcher.search(q, mode="hybrid", k=20)
-            return max(searcher.rerank_scores(q, docs))
-
-        a2 = [top_score(q) for q, _ in TESTS]
-        u2 = [top_score(q) for q in UNANSWERABLE]
-        print(f"  answerable   : min {min(a2):.2f}  max {max(a2):.2f}")
-        print(f"  unanswerable : min {min(u2):.2f}  max {max(u2):.2f}")
-        if max(u2) < min(a2):
-            print(f"  -> a rerank-score cutoff between {max(u2):.2f} and {min(a2):.2f} separates them.")
+        a2 = [s for s in (top_rerank_score(searcher, q) for q, _ in TESTS) if s is not None]
+        u2 = [s for s in (top_rerank_score(searcher, q) for q in UNANSWERABLE) if s is not None]
+        if a2 and u2:
+            print(f"  answerable   : min {min(a2):.2f}  max {max(a2):.2f}")
+            print(f"  unanswerable : min {min(u2):.2f}  max {max(u2):.2f}")
+            if max(u2) < min(a2):
+                print(f"  -> a rerank-score cutoff between {max(u2):.2f} and {min(a2):.2f} separates them.")
+            else:
+                print("  -> the ranges overlap: keep the prompt's 'Not found' rule as the safety net.")
         else:
-            print("  -> the ranges overlap: keep the prompt's 'Not found' rule as the safety net.")
+            print("  -> skipped: reranker returned no scores for answerable/unanswerable queries.")
 
     # ---- 2b. coverage of multi-fact questions, with and without neighbours ----
     print("\nCoverage: are ALL needed facts inside the context sent to the LLM?")
@@ -187,16 +229,19 @@ def main():
         print(f"  {mode:<7} plain {got[False]}/{len(COVERAGE)}   with neighbours {got[True]}/{len(COVERAGE)}")
 
     # ---- 3. optional chunk-size comparison -----------------------------------
-    sizes = [int(s) for s in args.chunks.split(",") if s.strip()]
     if sizes:
         print("\nChunk-size comparison (hybrid mode; first run builds each index):")
-        rows = []
+        chunk_rows = []
         for cs in sizes:
             ov = max(50, cs * 15 // 100)
             s = open_kb(f"data/eval_cs_{cs}", cs, ov).searcher
-            rows.append((f"size {cs} / ov {ov}", evaluate(s, "hybrid")))
-        print()
-        print_table(rows)
+            if s is None or not s.docs:
+                print(f"  Skipping size {cs}: empty index.")
+                continue
+            chunk_rows.append((f"size {cs} / ov {ov}", evaluate(s, "hybrid")))
+        if chunk_rows:
+            print()
+            print_table(chunk_rows)
 
 
 if __name__ == "__main__":

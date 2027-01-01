@@ -1,10 +1,16 @@
 .git
 .env
 .env.*
+!.env.example
 data
 brevora_index
 pdf
+*.pdf
+eval/docs
+eval/index
 results.txt
+PROJECT_MAP.md
+PROJECT_MASTER_GUIDE.md
 venv
 .venv
 __pycache__

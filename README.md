@@ -96,7 +96,7 @@ All settings are optional except the API key for your chosen provider (`GROQ_API
 | `CHUNK_SIZE` | `1000` | Character chunk size for `RecursiveCharacterTextSplitter`. |
 | `CHUNK_OVERLAP` | `150` | Character overlap between adjacent chunks. |
 | `MAX_CONTEXT_CHARS` | `9000` (Groq) / `0` (Gemini) | Character cap on retrieved context (`0` disables the cap). |
-| `MAX_VECTOR_DISTANCE` | `0.95` | FAISS L2² distance cutoff rejecting out-of-domain queries before calling the LLM (`0` disables). |
+| `MAX_VECTOR_DISTANCE` | `0.95` (`local:BAAI/bge-small-en-v1.5`) / `0.0` (uncalibrated) | Provider-aware FAISS L2² distance cutoff (`0` disables). Defaults to `0.95` only for the calibrated local BGE model and `0.0` (disabled) for uncalibrated models such as Gemini unless explicitly set. |
 | `EXPAND_NEIGHBORS` | `1` | Set to `1` to include adjacent chunks from the same file. |
 | `EXPAND_TOP_N` | `3` | Number of top hits whose adjacent chunks are added during expansion. |
 | `EMBED_BATCH` | `16` | Chunks embedded per batch during indexing. |

@@ -204,7 +204,11 @@ header[data-testid="stHeader"] button,
 # State
 # ----------------------------------------------------------------------------
 if "chats" not in st.session_state:
-    st.session_state.chats = chats.load_all()
+    try:
+        st.session_state.chats = chats.load_all()
+    except chats.CorruptChatsError as e:
+        st.error(str(e))
+        st.stop()
 if not st.session_state.chats:
     st.session_state.active = chats.create(st.session_state.chats)
 if st.session_state.get("active") not in st.session_state.chats:

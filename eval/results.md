@@ -11,12 +11,12 @@
 - **k (retrieval top-k)**: `5` (app default `TOP_K=6`)
 - **Expand neighbors (app config `RAG.EXPAND_NEIGHBORS`)**: `True` *(**NOT applied** during Hit@K / MRR scoring below — `eval/run_eval.py` calls `searcher.search()` directly, not `RAG.retrieve()`. Neighbor expansion IS applied during `--llm-check` via `RAG.answer_stream()`.)*
 - **Relevance threshold (`MAX_VECTOR_DISTANCE`)**: `0.95` *(**NOT applied** during Hit@K / MRR scoring below; applied during `--llm-check`.)*
-- **Verified questions scored**: `30` (skipped unverified: `0`)
+- **Scored questions**: `30` (`total=30`, `scored=30`, `unverified=0`)
 - **Chunk count**: `80`
 - **Indexing time**: `reused existing index` *(measured on initial `--rebuild` run: `52.606 s`, includes cold model load)*
 - **Process RSS memory**: `87.0 MB` *(before model load; measured on `--rebuild` run after loading models: `776.0 MB`)*
 - **Label provenance & audit**:
-  - `expected_page` labels in `eval/questions.csv` are **AI-labelled from PDF text and user spot-checked** — **not** independently double-annotated human ground truth.
+  - `expected_page` labels in `eval/questions.csv` are **AI-labelled from PDF text and user spot-checked** (updated consistently in CSV `status` column) — **not** independently double-annotated human ground truth.
   - Read-only page audit verified all 30 rows against `BREVORA_COMPLETE_PROJECT_GUIDE.pdf` (27 pages): **0 rows** had unsupported pages. Partial/uncertain secondary-page mappings noted (labels NOT silently altered):
     - `Q01` (`2|3|15`): `p.2` is a brief MOM/overview mention; `p.3` and `p.15` contain the fuller answer.
     - `Q14` (`10|16`): `p.10` lists `DEFAULT_WHISPER_MODEL = "base"` (model size only, not *why*); `p.16` answers both.

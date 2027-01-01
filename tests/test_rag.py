@@ -611,3 +611,250 @@ def test_optional_real_local_embedder_integration():
     vecs = emb.embed_documents(["hybrid search combines dense and sparse retrieval"])
     assert len(vecs) == 1
     assert len(vecs[0]) > 0
+
+
+def test_resolve_max_vector_distance_provider_aware(tmp_path, monkeypatch):
+    # Calibrated local BGE model gets 0.95 when env var is unset/blank
+    assert RAG.resolve_max_vector_distance("local:BAAI/bge-small-en-v1.5", "") == 0.95
+    # Uncalibrated providers/models default to 0.0 (disabled) instead of guessing
+    assert RAG.resolve_max_vector_distance("gemini:gemini-embedding-001", "") == 0.0
+    assert RAG.resolve_max_vector_distance("local:some-uncalibrated-model", "") == 0.0
+    # Explicit value overrides default for any provider
+    assert RAG.resolve_max_vector_distance("gemini:gemini-embedding-001", "1.2") == 1.2
+    assert RAG.resolve_max_vector_distance("local:BAAI/bge-small-en-v1.5", "0") == 0.0
+    with pytest.raises(ValueError, match=">= 0"):
+        RAG.resolve_max_vector_distance("local:BAAI/bge-small-en-v1.5", "-0.5")
+    for bad in ("nan", "inf", "-inf"):
+        with pytest.raises(ValueError, match="finite"):
+            RAG.resolve_max_vector_distance("local:BAAI/bge-small-en-v1.5", bad)
+
+    # End-to-end check: answerable query passes while irrelevant query is rejected
+    txt = tmp_path / "notes.txt"
+    txt.write_text("FAISS vector search and BM25 hybrid retrieval.", encoding="utf-8")
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False
+    )
+    kb.add_file(txt)
+    monkeypatch.setattr(RAG, "MAX_VECTOR_DISTANCE", 0.95)
+    # Identical-token query has small L2^2 distance and must not be rejected
+    assert len(RAG.retrieve(kb, "FAISS vector search and BM25 hybrid retrieval", mode="sim")) >= 1
+    # Completely disjoint query has large L2^2 distance (~2.0) and is rejected
+    assert RAG.retrieve(kb, "chocolate birthday cake recipe baking", mode="sim") == []
+
+
+def test_retrieve_reranker_fallback_is_narrow(tmp_path, monkeypatch):
+    txt = tmp_path / "topics.txt"
+    txt.write_text(
+        "BM25 keyword search matches KEDA.\n\nFAISS dense search matches semantic intent.",
+        encoding="utf-8",
+    )
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False
+    )
+    kb.add_file(txt)
+    s = kb.searcher
+
+    # 1. Missing optional reranker -> falls back cleanly to hybrid
+    monkeypatch.setattr(
+        s,
+        "rerank_scores",
+        lambda q, cands: (_ for _ in ()).throw(RAG.RerankerUnavailableError("missing sentence-transformers")),
+    )
+    fallback_docs = RAG.retrieve(kb, "BM25 KEDA", mode="rerank", k=2)
+    assert len(fallback_docs) >= 1
+
+    # 2. Unexpected CrossEncoder RuntimeError -> propagates untouched
+    monkeypatch.setattr(
+        s,
+        "rerank_scores",
+        lambda q, cands: (_ for _ in ()).throw(RuntimeError("CrossEncoder CUDA OOM")),
+    )
+    with pytest.raises(RuntimeError, match="CrossEncoder CUDA OOM"):
+        RAG.retrieve(kb, "BM25 KEDA", mode="rerank", k=2)
+
+    # 3. Embedding RuntimeError -> propagates untouched (even on rerank or other modes)
+    monkeypatch.setattr(
+        s,
+        "embed",
+        lambda q: (_ for _ in ()).throw(RuntimeError("embedding backend down")),
+    )
+    for mode in ("sim", "mmr", "hybrid", "rerank"):
+        with pytest.raises(RuntimeError, match="embedding backend down"):
+            RAG.retrieve(kb, "BM25 KEDA", mode=mode, k=2)
+
+    # 4. RerankerUnavailableError raised in a non-rerank mode is NOT silently swallowed
+    monkeypatch.setattr(s, "embed", lambda q: s.embeddings.embed_query(q))
+    monkeypatch.setattr(
+        s,
+        "_drop_toc",
+        lambda docs, k: (_ for _ in ()).throw(RAG.RerankerUnavailableError("unexpected")),
+    )
+    with pytest.raises(RAG.RerankerUnavailableError, match="unexpected"):
+        RAG.retrieve(kb, "BM25 KEDA", mode="sim", k=2)
+
+
+def test_throttle_oversized_and_lock_not_held_during_wait(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(RAG.time, "time", lambda: clock[0])
+
+    def fake_sleep(sec):
+        clock[0] += sec
+
+    monkeypatch.setattr(RAG.time, "sleep", fake_sleep)
+
+    th = RAG._Throttle(per_min=50)
+    # Oversized batch on empty window proceeds immediately instead of deadlocking
+    th.wait(200)
+    assert len(th.events) == 1
+
+    # On wait, lock must NOT be held (callback can acquire it without deadlock)
+    acquired_in_cb = []
+
+    def on_wait(_sec):
+        got = th._lock.acquire(blocking=False)
+        acquired_in_cb.append(got)
+        if got:
+            th._lock.release()
+
+    th.wait(10, on_wait=on_wait)
+    assert acquired_in_cb == [True]
+
+
+def test_add_file_rolls_back_in_memory_if_save_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOTES_DATA_DIR", str(tmp_path))
+    f1 = tmp_path / "first.txt"
+    f1.write_text("First valid document.", encoding="utf-8")
+    f2 = tmp_path / "second.txt"
+    f2.write_text("Second document that fails save.", encoding="utf-8")
+
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:v1", rate_limited=False
+    )
+    kb.add_file(f1)
+    assert kb.files() == ["first.txt"]
+    assert not (tmp_path / "idx" / "embed.json.tmp").exists()
+
+    def boom():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(kb, "_save", boom)
+    with pytest.raises(OSError, match="disk full"):
+        kb.add_file(f2)
+
+    assert kb.files() == ["first.txt"]
+
+
+def test_reranker_cached_safely_across_searchers(tmp_path, monkeypatch):
+    import sys
+    import threading
+    import types
+
+    loads = {"n": 0}
+    lock = threading.Lock()
+
+    class FakeCrossEncoder:
+        def __init__(self, name):
+            with lock:
+                loads["n"] += 1
+            self.name = name
+
+        def predict(self, pairs):
+            return [1.0] * len(pairs)
+
+    fake_st = types.SimpleNamespace(CrossEncoder=FakeCrossEncoder)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+    monkeypatch.setattr(RAG, "_rerankers", {})
+
+    r1 = RAG.get_reranker("fake-model")
+    r2 = RAG.get_reranker("fake-model")
+    assert r1 is r2
+    assert loads["n"] == 1
+
+    # Multiple threads racing on cold cache still load once
+    monkeypatch.setattr(RAG, "_rerankers", {})
+    loads["n"] = 0
+    results = []
+
+    def worker():
+        results.append(RAG.get_reranker("race-model"))
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert loads["n"] == 1
+    assert all(x is results[0] for x in results)
+
+
+def test_save_preserves_previous_disk_index_on_partial_write_and_swap_failure(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("NOTES_DATA_DIR", str(tmp_path))
+    idx_dir = tmp_path / "idx"
+    f1 = tmp_path / "first.txt"
+    f1.write_text("First valid document about FAISS persistence.", encoding="utf-8")
+    f2 = tmp_path / "second.txt"
+    f2.write_text("Second document that triggers partial save failure.", encoding="utf-8")
+
+    emb = FakeEmbeddings()
+    kb = RAG.KnowledgeBase(idx_dir, embeddings=emb, embed_id="fake:v1", rate_limited=False)
+    kb.add_file(f1)
+
+    orig_faiss = (idx_dir / "index.faiss").read_bytes()
+    orig_pkl = (idx_dir / "index.pkl").read_bytes()
+    orig_meta = (idx_dir / "embed.json").read_bytes()
+
+    # 1. Simulate save_local() writing index.faiss and then failing before index.pkl
+    def partial_save(folder_path):
+        (Path(folder_path) / "index.faiss").write_bytes(b"CORRUPT_PARTIAL_FAISS")
+        raise OSError("simulated disk failure after writing index.faiss")
+
+    monkeypatch.setattr(kb.vector, "save_local", partial_save)
+    with pytest.raises(OSError, match="simulated disk failure"):
+        kb.add_file(f2)
+
+    # Disk index is byte-for-byte unchanged, no temp/backup leftovers
+    assert (idx_dir / "index.faiss").read_bytes() == orig_faiss
+    assert (idx_dir / "index.pkl").read_bytes() == orig_pkl
+    assert (idx_dir / "embed.json").read_bytes() == orig_meta
+    assert [p.name for p in tmp_path.glob(".idx.*")] == []
+
+    # In-memory state rolled back and still searchable
+    assert kb.files() == ["first.txt"]
+    assert kb.searcher.search("FAISS persistence", mode="sim", k=1)
+
+    # Reopening from disk succeeds with the original valid index
+    reopened = RAG.KnowledgeBase(idx_dir, embeddings=emb, embed_id="fake:v1", rate_limited=False)
+    assert reopened.files() == ["first.txt"]
+    assert reopened.searcher.search("FAISS persistence", mode="sim", k=1)
+
+    # 2. Simulate directory swap failing after backup move -> backup restored cleanly
+    orig_rename = Path.rename
+
+    def fail_staging_rename(self, target):
+        if ".tmp." in self.name:
+            raise OSError("simulated rename failure")
+        return orig_rename(self, target)
+
+    monkeypatch.undo()
+    monkeypatch.setenv("NOTES_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(Path, "rename", fail_staging_rename)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        kb.add_file(f2)
+
+    assert (idx_dir / "index.faiss").read_bytes() == orig_faiss
+    assert (idx_dir / "index.pkl").read_bytes() == orig_pkl
+    assert (idx_dir / "embed.json").read_bytes() == orig_meta
+    assert [p.name for p in tmp_path.glob(".idx.*")] == []
+    assert kb.files() == ["first.txt"]
+    assert kb.searcher.search("FAISS persistence", mode="sim", k=1)
+
+    # 3. Failure on first file of an empty KB leaves vector=None and nothing on disk
+    empty_idx = tmp_path / "empty_idx"
+    kb_empty = RAG.KnowledgeBase(empty_idx, embeddings=emb, embed_id="fake:v1", rate_limited=False)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        kb_empty.add_file(f1)
+    assert kb_empty.vector is None
+    assert kb_empty.files() == []
+    assert not empty_idx.exists()

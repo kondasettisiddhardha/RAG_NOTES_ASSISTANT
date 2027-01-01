@@ -63,7 +63,7 @@ Command: `python measure_threshold.py` (before) / `python verify_after_threshold
 | How do I bake a chocolate birthday cake at home? | `dist=1.096`, `rr=-11.08` (retrieved `p.2`, sent to LLM) | `'Not found in your documents.'` (`docs=0`, LLM skipped) |
 | Who won the 2022 FIFA World Cup final? | `dist=1.078`, `rr=-10.92` (retrieved `p.8`, sent to LLM) | `'Not found in your documents.'` (`docs=0`, LLM skipped) |
 
-Calibration basis (26 answerable questions in `eval_retrieval.TESTS`): L2² distance `min=0.406`, `p90=0.751`, `max=0.788`; all 7 unanswerables (including in-domain ones) spanned `0.608–1.072`. In-domain unanswerables overlap answerables, so the prompt rule remains necessary.
+Calibration basis (`local:BAAI/bge-small-en-v1.5`, 26 answerable questions in `eval_retrieval.TESTS`): L2² distance `min=0.406`, `p90=0.751`, `max=0.788`; all 7 unanswerables (including in-domain ones) spanned `0.608–1.072`. Uncalibrated providers/models (e.g., Gemini) default to `MAX_VECTOR_DISTANCE=0.0` (disabled) unless explicitly configured. In-domain unanswerables overlap answerables, so the prompt rule remains necessary.
 
 ### Benchmark A — Phrase-Match Evaluation (`eval_retrieval.py`, 26 questions, 80 chunks)
 
@@ -108,17 +108,23 @@ Commands: `python eval/run_eval.py --rebuild`, `python eval/run_eval.py --llm-ch
 
 ---
 
-## 4. Remaining Weaknesses (Ranked)
+## 4. Resolved Improvements & Remaining Weaknesses
+
+### Resolved in Final Review
+
+1. **Corrupt or unreadable `chats.json` fails fast instead of wiping data** — `chats.load_all()` now catches `json.JSONDecodeError` and `UnicodeDecodeError`, logs the error, raises `CorruptChatsError` (leaving the file untouched), and validates chat IDs against `^[A-Za-z0-9_-]{1,64}$`. *(Single-user storage itself remains a limitation below.)*
+2. **Module-level cached `CrossEncoder` (`get_reranker`)** — Thread-safe double-checked locking shares one `CrossEncoder` instance across `Searcher` objects so switching chats no longer reloads model weights.
+
+### Remaining Weaknesses (Ranked)
 
 1. **No authentication / single-user shared state & cache** — All sessions share `data/chats.json` and `_kb_cache()`. *Fix*: Add user auth, per-user namespaces, and SQLite/Postgres persistence (or FastAPI + database backend).
 2. **FAISS pickle deserialization (`index.pkl`)** — Path-restricted to `NOTES_DATA_DIR`, but pickle still risks code execution if `data/` is tampered with. *Fix*: Store chunk text/metadata in JSON/SQLite alongside raw `faiss.write_index` / `faiss.read_index` (zero pickle).
-3. **Per-`Searcher` `CrossEncoder` instance** — Reloads `ms-marco-MiniLM-L-6-v2` weights (`105` tensors) when switching chats or rebuilding an index in `rerank` mode. *Fix*: Cache the `CrossEncoder` instance at module level alongside `_embeddings`.
-4. **High CPU latency in `rerank` mode (`1.32–1.40 s/q` warm) & cold embedding load (`42.3 s`)** — Expected on CPU without GPU/ONNX quantization. *Fix*: Default to `hybrid` for interactive low-latency usage (it achieved `0.90 MRR` and `0.97 Hit@5` on Benchmark B at `43.4 ms` uncached / `5.9 ms` search-only), or serve ONNX-quantized models.
-5. **Streamlit rerun latency floor (`~0.85–1.16 s` live clicks)** — WebSocket round-trip and full script reruns dominate warm UI clicks even when Python takes `76–111 ms`. *Fix*: Move UI to a thin frontend calling a FastAPI backend if sub-100 ms UX is needed.
-6. **In-domain unanswerable overlap** — `MAX_VECTOR_DISTANCE=0.95` stops out-of-domain queries, not in-domain ones missing from the PDF. *Fix*: Calibrate a combined hybrid/rerank abstain classifier on a larger labeled unanswerable dataset.
-7. **Single-document benchmark & AI-labelled eval set** — 26–30 questions on one 27-page PDF can overfit tuning decisions. *Fix*: Expand to 3–5 diverse PDFs with human-authored `question,expected_page` labels.
-8. **No OCR for scanned PDFs** — Image-only PDFs return a helpful error but cannot be indexed. *Fix*: Add optional Tesseract / vision-LLM OCR fallback behind a flag.
-9. **Deprecation warnings** — `langchain-community` (used for `FAISS`) and `pytest-asyncio` `asyncio_default_fixture_loop_scope`. *Fix*: Migrate FAISS wrapper directly to `faiss` + JSON docstore and configure `asyncio_default_fixture_loop_scope` in `pyproject.toml`.
+3. **High CPU latency in `rerank` mode (`1.32–1.40 s/q` warm) & cold embedding load (`42.3 s`)** — Expected on CPU without GPU/ONNX quantization. *Fix*: Default to `hybrid` for interactive low-latency usage (it achieved `0.90 MRR` and `0.97 Hit@5` on Benchmark B at `43.4 ms` uncached / `5.9 ms` search-only), or serve ONNX-quantized models.
+4. **Streamlit rerun latency floor (`~0.85–1.16 s` live clicks)** — WebSocket round-trip and full script reruns dominate warm UI clicks even when Python takes `76–111 ms`. *Fix*: Move UI to a thin frontend calling a FastAPI backend if sub-100 ms UX is needed.
+5. **In-domain unanswerable overlap** — `MAX_VECTOR_DISTANCE=0.95` stops out-of-domain queries, not in-domain ones missing from the PDF. *Fix*: Calibrate a combined hybrid/rerank abstain classifier on a larger labeled unanswerable dataset.
+6. **Single-document benchmark & AI-labelled eval set** — 26–30 questions on one 27-page PDF can overfit tuning decisions. *Fix*: Expand to 3–5 diverse PDFs with human-authored `question,expected_page` labels.
+7. **No OCR for scanned PDFs** — Image-only PDFs return a helpful error but cannot be indexed. *Fix*: Add optional Tesseract / vision-LLM OCR fallback behind a flag.
+8. **Deprecation warnings** — `langchain-community` (used for `FAISS`) and `pytest-asyncio` `asyncio_default_fixture_loop_scope`. *Fix*: Migrate FAISS wrapper directly to `faiss` + JSON docstore and configure `asyncio_default_fixture_loop_scope` in `pyproject.toml`.
 
 ---
 

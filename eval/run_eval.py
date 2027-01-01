@@ -65,24 +65,60 @@ def get_rss_mb():
     return None
 
 
+_UNVERIFIED_MARKERS = ("unverified", "needs human", "needs verification", "drafted by ai", "pending")
+
+
+def parse_expected_pages(raw_pages, row_num, question):
+    """Parse pipe-separated 1-indexed positive integers with row-specific error messages."""
+    parts = [p.strip() for p in raw_pages.split("|")]
+    pages = set()
+    for token in parts:
+        if not token:
+            raise ValueError(
+                f"Row {row_num} ({question[:40]!r}): empty page token in expected_page={raw_pages!r}."
+            )
+        try:
+            page = int(token)
+        except ValueError as e:
+            raise ValueError(
+                f"Row {row_num} ({question[:40]!r}): malformed page number {token!r} in expected_page={raw_pages!r}."
+            ) from e
+        if page <= 0:
+            raise ValueError(
+                f"Row {row_num} ({question[:40]!r}): page number must be >= 1, got {page} in expected_page={raw_pages!r}."
+            )
+        pages.add(page)
+    return pages
+
+
+def _is_marked_unverified(status_text):
+    low = (status_text or "").strip().lower()
+    return any(marker in low for marker in _UNVERIFIED_MARKERS)
+
+
 def load_verified_questions(csv_path):
+    """Return (verified_list, unverified_count, total_count).
+
+    Rows with blank expected_page or an explicit unverified status marker are excluded from scoring.
+    Malformed or non-positive expected_page values raise ValueError with row details.
+    """
     verified = []
     unverified = 0
+    total = 0
     with open(csv_path, encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
+        for row_num, row in enumerate(csv.DictReader(f), start=2):
             q = (row.get("question") or "").strip()
             raw_pages = (row.get("expected_page") or "").strip()
+            status_text = (row.get("status") or "").strip()
             if not q:
                 continue
-            if not raw_pages:
+            total += 1
+            if not raw_pages or _is_marked_unverified(status_text):
                 unverified += 1
                 continue
-            pages = {int(p.strip()) for p in raw_pages.split("|") if p.strip()}
-            if not pages:
-                unverified += 1
-                continue
+            pages = parse_expected_pages(raw_pages, row_num, q)
             verified.append((q, pages))
-    return verified, unverified
+    return verified, unverified, total
 
 
 def first_hit_rank(docs, expected_pages):
@@ -115,11 +151,14 @@ def main():
     if not q_path.exists():
         raise SystemExit(f"Questions file not found: {q_path}")
 
-    verified, unverified = load_verified_questions(q_path)
+    try:
+        verified, unverified, total = load_verified_questions(q_path)
+    except ValueError as e:
+        raise SystemExit(f"Invalid questions file: {e}") from e
     if not verified:
         raise SystemExit(
-            f"No verified questions found in {q_path} ({unverified} unverified row(s) with blank expected_page). "
-            "Fill in expected_page (1-indexed, e.g. '6' or '6|7') before running the final evaluation."
+            f"No scored questions found in {q_path} (total={total}, unverified={unverified}). "
+            "Fill in positive 1-indexed expected_page values and remove unverified status markers before running evaluation."
         )
 
     pdf_path = Path(args.pdf)
@@ -142,10 +181,13 @@ def main():
         index_time_s = time.perf_counter() - t0
 
     searcher = kb.searcher
+    if searcher is None or not searcher.docs:
+        raise SystemExit("Evaluation index is empty; nothing to search.")
     chunk_count = len(searcher.docs)
     rss_mb = get_rss_mb()
 
     rows = []
+    skipped_modes = []
     for mode in RAG.MODES:
         hits = {k: 0 for k in KS}
         rr_total = 0.0
@@ -160,8 +202,10 @@ def main():
                     if rank is not None and rank <= k:
                         hits[k] += 1
                 rr_total += (1.0 / rank) if rank is not None else 0.0
-        except RuntimeError as e:
-            print(f"Skipping mode '{mode}': {e}")
+        except Exception as e:  # noqa: BLE001
+            reason = f"{type(e).__name__}: {e}"
+            print(f"Skipping mode '{mode}': {reason}")
+            skipped_modes.append((mode, reason))
             continue
         n = len(verified)
         rows.append(
@@ -175,6 +219,10 @@ def main():
             }
         )
 
+    if not rows:
+        details = "; ".join(f"{m} ({r})" for m, r in skipped_modes)
+        raise SystemExit(f"All retrieval modes failed: {details}")
+
     lines = [
         "# Retrieval Evaluation Results",
         "",
@@ -187,14 +235,18 @@ def main():
         f"- **Reranker model**: `{RAG.RERANK_MODEL}`",
         f"- **Chunk size / overlap**: `{RAG.CHUNK_SIZE}` / `{RAG.CHUNK_OVERLAP}`",
         f"- **k (retrieval top-k)**: `{max(KS)}` (app default `TOP_K={RAG.TOP_K}`)",
-        f"- **Expand neighbors**: `{RAG.EXPAND_NEIGHBORS}`",
-        f"- **Relevance threshold (`MAX_VECTOR_DISTANCE`)**: `{RAG.MAX_VECTOR_DISTANCE}`",
-        f"- **Verified questions scored**: `{len(verified)}` (skipped unverified: `{unverified}`)",
+        f"- **Expand neighbors (app config `RAG.EXPAND_NEIGHBORS`)**: `{RAG.EXPAND_NEIGHBORS}` "
+        "*(NOT applied during component-level `searcher.search()` scoring below; applied during `--llm-check` via `RAG.answer_stream()`.)*",
+        f"- **Relevance threshold (`MAX_VECTOR_DISTANCE`)**: `{RAG.MAX_VECTOR_DISTANCE}` "
+        "*(NOT applied during component-level `searcher.search()` scoring below; applied during `--llm-check`.)*",
+        f"- **Total questions**: `{total}`",
+        f"- **Scored questions**: `{len(verified)}`",
+        f"- **Unverified questions (excluded)**: `{unverified}`",
         f"- **Chunk count**: `{chunk_count}`",
         f"- **Indexing time**: `{f'{index_time_s:.3f} s' if index_time_s is not None else 'reused existing index'}`",
         f"- **Process RSS memory**: `{f'{rss_mb} MB' if rss_mb is not None else 'unavailable'}`",
         "",
-        "## Retrieval Metrics (page-level match)",
+        "## Retrieval Metrics (component-level `searcher.search()`, BEFORE neighbor expansion)",
         "",
         "| Mode | Hit@1 | Hit@3 | Hit@5 | MRR | Avg Latency (ms/q) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
@@ -204,6 +256,10 @@ def main():
             f"| `{r['mode']}` | {r['hit1']:.2f} | {r['hit3']:.2f} | {r['hit5']:.2f} | "
             f"{r['mrr']:.2f} | {r['latency_ms']:.1f} |"
         )
+    if skipped_modes:
+        lines.extend(["", "### Skipped Retrieval Modes", ""])
+        for mode, reason in skipped_modes:
+            lines.append(f"- `{mode}`: {reason}")
 
     if args.llm_check:
         key_var = "GROQ_API_KEY" if RAG.LLM_PROVIDER == "groq" else "GEMINI_API_KEY"

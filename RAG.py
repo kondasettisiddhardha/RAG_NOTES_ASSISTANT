@@ -16,10 +16,14 @@ import importlib.util
 import itertools
 import json
 import logging
+import math
 import os
 import re
+import shutil
+import threading
 import time
 import tomllib
+import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -107,10 +111,34 @@ EMBED_BATCH = int(os.environ.get("EMBED_BATCH", 16))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", 25))
 # Free tier allows ~30,000 embedding tokens per minute; stay safely below it.
 EMBED_TOKENS_PER_MIN = int(os.environ.get("EMBED_TOKENS_PER_MIN", 22000))
-# Reject out-of-domain queries whose closest FAISS L2^2 distance exceeds this cutoff (0 disables).
-# Measured with BAAI/bge-small-en-v1.5 on BREVORA_COMPLETE_PROJECT_GUIDE.pdf:
+# Calibrated FAISS L2^2 distance cutoffs (lower = closer, 0 disables).
+# Only add entries backed by actual measurement on that exact embedding model.
+# Measured with local:BAAI/bge-small-en-v1.5 on BREVORA_COMPLETE_PROJECT_GUIDE.pdf:
 # answerables 0.406-0.788 (n=26) vs. out-of-domain irrelevant queries 1.072-1.096 (n=3).
-MAX_VECTOR_DISTANCE = float(os.environ.get("MAX_VECTOR_DISTANCE", 0.95))
+_CALIBRATED_MAX_VECTOR_DISTANCE = {
+    "local:BAAI/bge-small-en-v1.5": 0.95,
+}
+
+
+def resolve_max_vector_distance(embed_id=EMBED_ID, raw_value=None):
+    """Return the effective FAISS L2^2 relevance cutoff for embed_id.
+
+    - If MAX_VECTOR_DISTANCE is explicitly set (non-empty), honor it (0 disables).
+    - Otherwise, use a calibrated default only when one exists for embed_id;
+      for uncalibrated providers/models (e.g. Gemini), return 0.0 (disabled).
+    """
+    if raw_value is None:
+        raw_value = os.environ.get("MAX_VECTOR_DISTANCE", "")
+    raw_str = str(raw_value).strip()
+    if raw_str:
+        val = float(raw_str)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"MAX_VECTOR_DISTANCE must be finite and >= 0 (0 disables), got {val}")
+        return val
+    return _CALIBRATED_MAX_VECTOR_DISTANCE.get(embed_id, 0.0)
+
+
+MAX_VECTOR_DISTANCE = resolve_max_vector_distance(EMBED_ID)
 NOT_FOUND_TEXT = "Not found in your documents."
 
 MODES = ("sim", "mmr", "hybrid", "rerank")
@@ -316,22 +344,58 @@ class _Throttle:
     def __init__(self, per_min):
         self.per_min = per_min
         self.events = []  # (time, tokens)
+        self._lock = threading.Lock()
 
     def wait(self, tokens, on_wait=None):
+        warned_oversized = False
         while True:
-            now = time.time()
-            self.events = [(t, k) for t, k in self.events if now - t < 60]
-            used = sum(k for _, k in self.events)
-            if not self.events or used + tokens <= self.per_min:
-                break
-            pause = 60 - (now - self.events[0][0]) + 0.5
+            pause = 0.0
+            with self._lock:
+                now = time.time()
+                self.events = [(t, k) for t, k in self.events if now - t < 60]
+                used = sum(k for _, k in self.events)
+                if tokens > self.per_min and not warned_oversized:
+                    logger.warning(
+                        "Single embedding batch (%d tokens) exceeds per-minute budget (%d); "
+                        "sending once the window clears.",
+                        tokens,
+                        self.per_min,
+                    )
+                    warned_oversized = True
+                if not self.events or used + tokens <= self.per_min:
+                    self.events.append((now, tokens))
+                    return
+                pause = 60 - (now - self.events[0][0]) + 0.5
+            # Never hold the lock while invoking callbacks or sleeping.
             if on_wait:
                 on_wait(int(pause) + 1)
             time.sleep(max(pause, 1))
-        self.events.append((time.time(), tokens))
 
 
 _THROTTLE = _Throttle(EMBED_TOKENS_PER_MIN)
+
+
+class RerankerUnavailableError(RuntimeError):
+    """Raised only when the optional sentence-transformers reranker package is missing."""
+
+
+_rerankers = {}
+_rerankers_lock = threading.Lock()
+
+
+def get_reranker(model_name=RERANK_MODEL):
+    """Load and cache the cross-encoder reranker safely across Searcher instances."""
+    if model_name not in _rerankers:
+        with _rerankers_lock:
+            if model_name not in _rerankers:
+                try:
+                    from sentence_transformers import CrossEncoder
+                except ImportError as e:
+                    raise RerankerUnavailableError(
+                        "Rerank mode needs: pip install sentence-transformers"
+                    ) from e
+                _rerankers[model_name] = CrossEncoder(model_name)
+    return _rerankers[model_name]
 
 
 # ----------------------------------------------------------------------------
@@ -379,11 +443,7 @@ class Searcher:
 
     def _load_reranker(self):
         if self._reranker is None:
-            try:
-                from sentence_transformers import CrossEncoder
-            except ImportError as e:
-                raise RuntimeError("Rerank mode needs: pip install sentence-transformers") from e
-            self._reranker = CrossEncoder(RERANK_MODEL)
+            self._reranker = get_reranker(RERANK_MODEL)
         return self._reranker
 
     def rerank_scores(self, query, docs):
@@ -540,13 +600,44 @@ class KnowledgeBase:
                 time.sleep(pause)
 
     def _save(self):
-        self._searcher = None
         if self.vector is None or not self.vector.docstore._dict:
             self.reset()
             return
-        self.path.mkdir(parents=True, exist_ok=True)
-        self.vector.save_local(str(self.path))
-        (self.path / "embed.json").write_text(json.dumps({"id": self.embed_id}))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tag = uuid.uuid4().hex[:8]
+        staging = self.path.parent / f".{self.path.name}.tmp.{tag}"
+        backup = self.path.parent / f".{self.path.name}.bak.{tag}"
+        staging.mkdir(parents=True, exist_ok=False)
+        try:
+            # Stage all index files into a sibling directory on the same volume so a partial
+            # write inside save_local() or embed.json never touches the existing valid index.
+            self.vector.save_local(str(staging))
+            (staging / "embed.json").write_text(json.dumps({"id": self.embed_id}), encoding="utf-8")
+            for required in ("index.faiss", "index.pkl", "embed.json"):
+                target = staging / required
+                if not target.exists() or target.stat().st_size == 0:
+                    raise OSError(f"Staged index file is missing or empty: {required}")
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+        # Windows cannot replace a non-empty directory in place, so move the old directory
+        # aside to a same-volume backup, move staging into place, and restore on failure.
+        had_existing = self.path.exists()
+        moved_old = False
+        try:
+            if had_existing:
+                self.path.rename(backup)
+                moved_old = True
+            staging.rename(self.path)
+        except Exception:
+            if moved_old and backup.exists() and not self.path.exists():
+                backup.rename(self.path)
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        if moved_old:
+            shutil.rmtree(backup, ignore_errors=True)
+        self._searcher = None
 
     def add_file(self, path, progress=None, on_wait=None):
         """Index a file. Returns the number of chunks. Never leaves a half-indexed file."""
@@ -559,10 +650,12 @@ class KnowledgeBase:
                 self._add_batch(chunks[i : i + EMBED_BATCH], on_wait)
                 if progress:
                     progress(min(i + EMBED_BATCH, len(chunks)), len(chunks))
+            self._save()
         except Exception:
             self._remove(name)
+            if self.vector is not None and not self.vector.docstore._dict:
+                self.vector = None
             raise
-        self._save()
         return len(chunks)
 
     def _remove(self, name):
@@ -876,6 +969,7 @@ def retrieve(kb, query, mode=DEFAULT_MODE, history=None, k=TOP_K, expand=True, m
         return []
     q = _retrieval_query(query, history)
     if MAX_VECTOR_DISTANCE > 0:
+        # LangChain FAISS returns L2^2 distance on IndexFlatL2 (lower = closer).
         top = searcher.vector.similarity_search_with_score_by_vector(searcher.embed(q), k=1)
         if not top or float(top[0][1]) > MAX_VECTOR_DISTANCE:
             logger.info(
@@ -886,7 +980,10 @@ def retrieve(kb, query, mode=DEFAULT_MODE, history=None, k=TOP_K, expand=True, m
             return []
     try:
         docs = searcher.search(q, mode=mode, k=k)
-    except RuntimeError:  # rerank without sentence-transformers: fall back quietly
+    except RerankerUnavailableError:
+        if mode != "rerank":
+            raise
+        logger.warning("Optional reranker unavailable; falling back from 'rerank' to 'hybrid'.")
         docs = searcher.search(q, mode="hybrid", k=k)
     cap = MAX_CONTEXT_CHARS if max_chars is None else max_chars
     if EXPAND_NEIGHBORS and expand:

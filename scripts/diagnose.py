@@ -62,9 +62,17 @@ def snippet(text, word, width=110):
     return text[a:b].replace("\n", " ")
 
 
+def contains_term(text, word):
+    """Whole-word match so 'art' does not falsely match 'start'."""
+    return bool(re.search(rf"\b{re.escape(word)}\b", text, re.IGNORECASE))
+
+
 def pick_chat(chat_id):
     allc = chats.load_all()
     if chat_id:
+        if chat_id not in allc:
+            available = ", ".join(sorted(allc)) or "(none)"
+            raise SystemExit(f"Chat ID {chat_id!r} not found. Available chat IDs: {available}")
         return allc[chat_id]["id"], allc[chat_id]["title"]
     for c in chats.recent_first(allc):
         kb = RAG.KnowledgeBase(chats.index_path(c["id"]))
@@ -93,6 +101,8 @@ def main():
             "Open the chat in the app once so it re-indexes, then run this again."
         )
     s = kb.searcher
+    if s is None or not s.docs:
+        raise SystemExit(f"Chat '{title}' ({cid}) has no indexed documents.")
     print(
         f"Files: {kb.files()} | chunks: {len(s.docs)} | embeddings: {RAG.EMBED_ID} | mode: {RAG.DEFAULT_MODE}"
     )
@@ -104,41 +114,49 @@ def main():
     # 1. is the text there?
     words = [w for w in re.findall(r"[a-z0-9]+", args.question.lower()) if len(w) > 2 and w not in STOP]
     phrase = " ".join(words)
-    print(f"\n[1] Is the text in the index?  (searching for: {words})")
-    in_phrase = [d for d in s.docs if phrase and phrase in re.sub(r"\s+", " ", d.page_content.lower())]
-    print(f"   exact phrase '{phrase}': found in {len(in_phrase)} chunk(s)")
-    for d in in_phrase[:4]:
-        print(f"      {RAG.src(d)} {RAG.loc(d)}: ...{snippet(d.page_content, words[0])}...")
-    for w in words:
-        n = sum(w in d.page_content.lower() for d in s.docs)
-        print(f"   word '{w}': in {n} chunk(s)")
-    if not any(sum(w in d.page_content.lower() for d in s.docs) for w in words):
-        print(
-            "   -> None of these words are in the index. The PDF text may not have been extracted "
-            "(text inside images, scanned pages) or the document uses different words."
-        )
+    print(f"\n[1] Is the text in the index?  (searching whole words: {words})")
+    if not words:
+        print("   -> No searchable content words left after removing stop words/short tokens.")
+    else:
+        in_phrase = [d for d in s.docs if phrase and phrase in re.sub(r"\s+", " ", d.page_content.lower())]
+        print(f"   exact phrase '{phrase}': found in {len(in_phrase)} chunk(s)")
+        for d in in_phrase[:4]:
+            print(f"      {RAG.src(d)} {RAG.loc(d)}: ...{snippet(d.page_content, words[0])}...")
+        counts = {w: sum(contains_term(d.page_content, w) for d in s.docs) for w in words}
+        for w, n in counts.items():
+            print(f"   word '{w}': in {n} chunk(s)")
+        if not any(counts.values()):
+            print(
+                "   -> None of these words are in the index. The PDF text may not have been extracted "
+                "(text inside images, scanned pages) or the document uses different words."
+            )
     mid = s.docs[len(s.docs) // 2]
     print(f"   extraction sample ({RAG.loc(mid)}): {mid.page_content[:200]!r}")
 
-    # 2. what does retrieval return?
-    print("\n[2] What does retrieval return?")
+    # 2. what does raw retrieval return?
+    print(
+        "\n[2] What does raw searcher.search() return? "
+        "(BEFORE MAX_VECTOR_DISTANCE threshold and neighbor expansion)"
+    )
     modes = [m for m in ("sim", "hybrid", "rerank") if m != "rerank" or RAG.rerank_available()]
     for mode in modes:
         docs = s.search(args.question, mode=mode, k=5)
         print(f"   {mode}:")
         for i, d in enumerate(docs, 1):
-            has = any(w in d.page_content.lower() for w in words)
+            has = any(contains_term(d.page_content, w) for w in words)
             print(
                 f"      {i}. {RAG.loc(d):<9} {'has-words' if has else '         '} "
                 f"{d.page_content[:90].replace(chr(10), ' ')!r}"
             )
 
-    # 3. what the model receives / says
+    # 3. what the model receives / says (after threshold, TOC drop, neighbor expansion, char cap)
     docs = RAG.retrieve(kb, args.question, RAG.DEFAULT_MODE)
     ctx = RAG.format_context(docs)
     print(
-        f"\n[3] Context sent to the model: {len(docs)} chunks, {len(ctx)} characters "
-        f"(cap {RAG.MAX_CONTEXT_CHARS or 'none'}), pages {sorted({RAG.loc(d) for d in docs})}"
+        "\n[3] Final RAG.retrieve() context sent to the model "
+        f"(after threshold={RAG.MAX_VECTOR_DISTANCE}, expand={RAG.EXPAND_NEIGHBORS}, "
+        f"cap={RAG.MAX_CONTEXT_CHARS or 'none'}): "
+        f"{len(docs)} chunks, {len(ctx)} characters, pages {sorted({RAG.loc(d) for d in docs})}"
     )
     if args.ask:
         text, used = RAG.answer(kb, args.question, RAG.DEFAULT_MODE)
