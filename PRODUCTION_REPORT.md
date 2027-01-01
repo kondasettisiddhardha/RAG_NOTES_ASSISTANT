@@ -28,11 +28,13 @@ Summary of all verified changes, measurements, gaps, and honest interview takeaw
 
 ### Tests, Lint & Format
 
-| Metric | Before (`f7b492e`) | After (`production-readiness`) | Command |
+| Metric | Before (`f7b492e`) | After (`production-readiness` audit) | Command |
 | :--- | :---: | :---: | :--- |
-| Pytest suite | `25 passed, 2 warnings in 14.34s` | `37 passed, 1 skipped, 2 warnings in 12.32s` | `python -m pytest -v` / `python -m pytest -q` |
+| Pytest suite | `25 passed, 2 warnings in 14.34s` | `37 passed, 1 skipped, 2 warnings in 9.52s` | `python -m pytest -q` |
 | Ruff lint | `All checks passed!` | `All checks passed!` | `python -m ruff check .` |
-| Ruff format | `10 files would be reformatted, 4 files already formatted` | `17 files already formatted` | `python -m ruff format --check .` |
+| Ruff format | `10 files would be reformatted, 4 files already formatted` | `18 files already formatted` | `python -m ruff format --check .` |
+
+*(Reconciliation of prior test-duration numbers: all three runs executed the exact same `37 passed, 1 skipped, 2 warnings` test suite on Python `3.12.2` — `12.32s` right after `ruff format`, `11.76s` before committing `PRODUCTION_REPORT.md`, and `9.52s` during the final audit. The difference is normal OS/CPU run-to-run variance, not a change in test count.)*
 
 *(The 1 skipped test is `test_optional_real_local_embedder_integration`, marked `@pytest.mark.integration` and skipped unless `RUN_INTEGRATION_TESTS=1`.)*
 
@@ -76,17 +78,20 @@ Commands: historical `results.txt` (`gemini-embedding-001`) vs `python run_eval_
 
 ### Benchmark B — Page-Match Evaluation (`eval/run_eval.py`, 30 questions, 80 chunks)
 
-Commands: `python eval/run_eval.py --rebuild` and `python eval/run_eval.py --llm-check` (saved in [eval/results.md](eval/results.md); `local:BAAI/bge-small-en-v1.5`, `cross-encoder/ms-marco-MiniLM-L-6-v2`, `CHUNK_SIZE=1000`, `CHUNK_OVERLAP=150`, `k=5`, `MAX_VECTOR_DISTANCE=0.95`).
+Commands: `python eval/run_eval.py --rebuild`, `python eval/run_eval.py --llm-check`, and `python bench_latency_separated.py` (saved in [eval/results.md](eval/results.md); `local:BAAI/bge-small-en-v1.5`, `cross-encoder/ms-marco-MiniLM-L-6-v2`, `CHUNK_SIZE=1000`, `CHUNK_OVERLAP=150`, `k=5`).
 
+- **Neighbor expansion & threshold**: **NOT applied** during Hit@K / MRR scoring (`eval/run_eval.py` calls `searcher.search()` directly, not `RAG.retrieve()`). Both **are** applied during `--llm-check` (`RAG.answer_stream()`).
+- **Label audit**: All 30 `expected_page` labels are **AI-labelled from PDF text and user spot-checked** (not independently double-annotated ground truth). Read-only page audit confirmed 0 unsupported pages, with partial-coverage notes on `Q01` (`p.2` brief mention), `Q14` (`p.10` model size only), and `Q19` (`p.15` multi-engine rationale vs `p.21` explicit 2026 Q&A).
 - **Indexing time** (`--rebuild`): `52.606 s` (includes cold model load)
 - **Process RSS memory**: `87.0 MB` (before model load) / `776.0 MB` (after loading models on `--rebuild`)
+- **Cold init (isolated, `bench_latency_separated.py`)**: reopen saved index `222.12 ms`, embedding init `42.299 s`, reranker init `0.489 s` (after `torch` imported). Warm query embedding only: mean `36.57 ms` / median `35.77 ms` (`29.20–52.70 ms`).
 
-| Mode | Hit@1 | Hit@3 | Hit@5 | MRR | Avg Latency (ms/q) (`--rebuild` / reused) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `sim` | 0.73 | 0.87 | 0.87 | 0.79 | `38.6` / `1204.1` *(cold embed load)* |
-| `mmr` | 0.73 | 0.87 | 0.93 | 0.81 | `20.2` / `5.2` *(cached query vecs)* |
-| `hybrid` | 0.87 | 0.93 | 0.97 | 0.90 | `6.3` / `5.9` *(cached query vecs)* |
-| `rerank` | 0.90 | 0.93 | 0.93 | 0.91 | `1321.1` / `1495.4` |
+| Mode | Hit@1 | Hit@3 | Hit@5 | MRR | Warm Uncached (ms/q: mean / med) | Warm Pre-Cached Search-Only (ms/q: mean / med) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `sim` | 0.73 | 0.87 | 0.87 | 0.79 | `45.50` / `42.58` | `1.97` / `1.96` |
+| `mmr` | 0.73 | 0.87 | 0.93 | 0.81 | `59.44` / `56.31` | `20.74` / `20.43` |
+| `hybrid` | 0.87 | 0.93 | 0.97 | 0.90 | `43.41` / `44.61` | `5.93` / `5.32` |
+| `rerank` | 0.90 | 0.93 | 0.93 | 0.91 | `1402.68` / `1409.55` | `1319.93` / `1317.64` |
 
 - **10-question Groq LLM check** (`openai/gpt-oss-120b`, TTFA range `1.86–25.37 s`): saved in [eval/results.md](eval/results.md) as a manual-review table (`_pending review_`). No accuracy percentage is claimed until human grading is completed.
 
@@ -108,7 +113,7 @@ Commands: `python eval/run_eval.py --rebuild` and `python eval/run_eval.py --llm
 1. **No authentication / single-user shared state & cache** — All sessions share `data/chats.json` and `_kb_cache()`. *Fix*: Add user auth, per-user namespaces, and SQLite/Postgres persistence (or FastAPI + database backend).
 2. **FAISS pickle deserialization (`index.pkl`)** — Path-restricted to `NOTES_DATA_DIR`, but pickle still risks code execution if `data/` is tampered with. *Fix*: Store chunk text/metadata in JSON/SQLite alongside raw `faiss.write_index` / `faiss.read_index` (zero pickle).
 3. **Per-`Searcher` `CrossEncoder` instance** — Reloads `ms-marco-MiniLM-L-6-v2` weights (`105` tensors) when switching chats or rebuilding an index in `rerank` mode. *Fix*: Cache the `CrossEncoder` instance at module level alongside `_embeddings`.
-4. **High CPU latency in `rerank` mode (`1.3–1.5 s/q`) & cold index load (`~52.6 s`)** — Expected on CPU without GPU/ONNX quantization. *Fix*: Default to `hybrid` for interactive low-latency usage (it achieved `0.90 MRR` and `0.97 Hit@5` on Benchmark B at `<10 ms` warm), or serve ONNX-quantized models.
+4. **High CPU latency in `rerank` mode (`1.32–1.40 s/q` warm) & cold embedding load (`42.3 s`)** — Expected on CPU without GPU/ONNX quantization. *Fix*: Default to `hybrid` for interactive low-latency usage (it achieved `0.90 MRR` and `0.97 Hit@5` on Benchmark B at `43.4 ms` uncached / `5.9 ms` search-only), or serve ONNX-quantized models.
 5. **Streamlit rerun latency floor (`~0.85–1.16 s` live clicks)** — WebSocket round-trip and full script reruns dominate warm UI clicks even when Python takes `76–111 ms`. *Fix*: Move UI to a thin frontend calling a FastAPI backend if sub-100 ms UX is needed.
 6. **In-domain unanswerable overlap** — `MAX_VECTOR_DISTANCE=0.95` stops out-of-domain queries, not in-domain ones missing from the PDF. *Fix*: Calibrate a combined hybrid/rerank abstain classifier on a larger labeled unanswerable dataset.
 7. **Single-document benchmark & AI-labelled eval set** — 26–30 questions on one 27-page PDF can overfit tuning decisions. *Fix*: Expand to 3–5 diverse PDFs with human-authored `question,expected_page` labels.

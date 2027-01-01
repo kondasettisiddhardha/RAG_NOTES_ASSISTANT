@@ -131,16 +131,16 @@ Reproduce with:
 python eval\run_eval.py
 ```
 
-Full configuration and results are recorded in [eval/results.md](eval/results.md) (`local:BAAI/bge-small-en-v1.5`, `cross-encoder/ms-marco-MiniLM-L-6-v2`, `k=5`, `MAX_VECTOR_DISTANCE=0.95`, indexing time `52.606 s` on `--rebuild`, RSS `776.0 MB` after loading models / `87.0 MB` before model load):
+Full configuration, label audit, and results are recorded in [eval/results.md](eval/results.md) (`local:BAAI/bge-small-en-v1.5`, `cross-encoder/ms-marco-MiniLM-L-6-v2`, `k=5`, **scored BEFORE neighbor expansion and relevance thresholding**, indexing time `52.606 s` on `--rebuild`, RSS `776.0 MB` after loading models / `87.0 MB` before model load):
 
-| Mode | Hit@1 | Hit@3 | Hit@5 | MRR | Avg Latency (ms/q)* |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `sim` | 0.73 | 0.87 | 0.87 | 0.79 | 38.6 *(warm)* / 1204.1 *(cold load)* |
-| `mmr` | 0.73 | 0.87 | 0.93 | 0.81 | 20.2 / 5.2 |
-| `hybrid` | 0.87 | 0.93 | 0.97 | 0.90 | 6.3 / 5.9 |
-| `rerank` | **0.90** | **0.93** | 0.93 | **0.91** | 1321.1 / 1495.4 |
+| Mode | Hit@1 | Hit@3 | Hit@5 | MRR | Warm Uncached (ms/q: mean / med)* | Warm Pre-Cached Search-Only (ms/q: mean / med)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `sim` | 0.73 | 0.87 | 0.87 | 0.79 | 45.50 / 42.58 | 1.97 / 1.96 |
+| `mmr` | 0.73 | 0.87 | 0.93 | 0.81 | 59.44 / 56.31 | 20.74 / 20.43 |
+| `hybrid` | 0.87 | 0.93 | 0.97 | 0.90 | 43.41 / 44.61 | 5.93 / 5.32 |
+| `rerank` | **0.90** | **0.93** | 0.93 | **0.91** | 1402.68 / 1409.55 | 1319.93 / 1317.64 |
 
-*\*`mmr` and `hybrid` reused query embeddings cached by `Searcher._qcache` during `sim`. Expected-page labels in `eval/questions.csv` were AI-labelled from PDF text and user spot-checked (not independently gold-standard annotated).*
+*\*Separated cold vs warm latency benchmark (warm-up excluded): cold embedding init `42.299 s`, cold reranker init `0.489 s` (after `torch` loaded), warm query embedding only `36.57 ms` mean. Expected-page labels in `eval/questions.csv` are AI-labelled from PDF text and user spot-checked (not independently double-annotated human ground truth).*
 
 ### Benchmark B — Phrase-Match Evaluation (`eval_retrieval.py`, 26 questions)
 
