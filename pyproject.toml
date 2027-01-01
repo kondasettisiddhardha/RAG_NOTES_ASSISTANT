@@ -1,6 +1,13 @@
+[project]
+name = "notes-assistant"
+version = "0.1.0"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "integration: optional test requiring real local embedding model (set RUN_INTEGRATION_TESTS=1)",
+]
 
 [tool.ruff]
 target-version = "py312"

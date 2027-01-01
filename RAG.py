@@ -5,24 +5,28 @@
 * Searcher           4 retrieval modes: sim, mmr, hybrid, rerank (+ neighbour chunks)
 * answer / summarize / make_quiz   LLM tasks with page-level citations
 
-.env settings (all optional except the key):
-    GEMINI_API_KEY=...
-    LLM_MODELS=gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash-lite   # tried in order
-    RETRIEVAL_MODE=rerank        # sim | mmr | hybrid | rerank
-    CHUNK_SIZE=1000
-    CHUNK_OVERLAP=150
-    EXPAND_NEIGHBORS=1
+Configuration is loaded from environment variables (see .env.example):
+    LLM_PROVIDER, GROQ_API_KEY / GEMINI_API_KEY, GROQ_MODELS / LLM_MODELS,
+    EMBED_PROVIDER, LOCAL_EMBED_MODEL, RETRIEVAL_MODE, CHUNK_SIZE,
+    CHUNK_OVERLAP, MAX_CONTEXT_CHARS, MAX_VECTOR_DISTANCE, EXPAND_NEIGHBORS,
+    EMBED_TOKENS_PER_MIN, NOTES_DATA_DIR, PDF_PATH.
 """
+
+import importlib.util
 import itertools
 import json
 import logging
+import math
 import os
 import re
+import shutil
+import threading
 import time
+import tomllib
+import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -30,12 +34,51 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 load_dotenv()
 
+_SECRET_PATTERNS = re.compile(r"(?:gsk_[A-Za-z0-9]+|AIza[0-9A-Za-z_-]+|sk-[A-Za-z0-9_-]+|Bearer\s+\S+)")
+
+
+def _redact_secrets(msg):
+    return _SECRET_PATTERNS.sub("[REDACTED]", str(msg))
+
+
+class _SecretRedactingFilter(logging.Filter):
+    """Ensure API keys and bearer tokens never appear in emitted log messages."""
+
+    def filter(self, record):
+        if isinstance(record.msg, str):
+            record.msg = _redact_secrets(record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: _redact_secrets(v) if isinstance(v, str) else v for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(_redact_secrets(a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+def install_secret_filter(target_logger):
+    if not any(isinstance(f, _SecretRedactingFilter) for f in target_logger.filters):
+        target_logger.addFilter(_SecretRedactingFilter())
+
+
 logger = logging.getLogger(__name__)
+install_secret_filter(logger)
+
+
+def _load_version():
+    pyproject = Path(__file__).resolve().parent / "pyproject.toml"
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        return data.get("project", {}).get("version", "0.0.0")
+    except (OSError, tomllib.TOMLDecodeError):
+        return "0.0.0"
+
 
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-VERSION = "2026-11-07-shrink-413"  # shown by diagnose.py so you can check you have the latest file
+VERSION = _load_version()
 PDF_PATH = os.environ.get("PDF_PATH", "BREVORA_COMPLETE_PROJECT_GUIDE.pdf")  # used by eval
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", 1000))
 CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", 150))
@@ -52,19 +95,51 @@ LLM_MODEL = LLM_MODELS[0]
 EMBED_PROVIDER = os.environ.get(
     "EMBED_PROVIDER", "local" if LLM_PROVIDER == "groq" else "gemini"
 ).lower()  # local | gemini
-EMBED_MODEL = "gemini-embedding-001"
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "gemini-embedding-001")
 LOCAL_EMBED_MODEL = os.environ.get("LOCAL_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 EMBED_ID = f"gemini:{EMBED_MODEL}" if EMBED_PROVIDER == "gemini" else f"local:{LOCAL_EMBED_MODEL}"
-QUERY_PREFIX = "Represent this sentence for searching relevant passages: "  # bge models
+QUERY_PREFIX = os.environ.get(
+    "QUERY_PREFIX", "Represent this sentence for searching relevant passages: "
+)  # bge models
 # Groq's free tier allows few tokens per minute, so cap the context sent per question.
 MAX_CONTEXT_CHARS = int(os.environ.get("MAX_CONTEXT_CHARS", 9000 if LLM_PROVIDER == "groq" else 0))
-RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-TOP_K = 6
+RERANK_MODEL = os.environ.get("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+TOP_K = int(os.environ.get("TOP_K", 6))
 EXPAND_NEIGHBORS = os.environ.get("EXPAND_NEIGHBORS", "1") == "1"
-EXPAND_TOP_N = 3
-EMBED_BATCH = 16
+EXPAND_TOP_N = int(os.environ.get("EXPAND_TOP_N", 3))
+EMBED_BATCH = int(os.environ.get("EMBED_BATCH", 16))
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", 25))
 # Free tier allows ~30,000 embedding tokens per minute; stay safely below it.
 EMBED_TOKENS_PER_MIN = int(os.environ.get("EMBED_TOKENS_PER_MIN", 22000))
+# Calibrated FAISS L2^2 distance cutoffs (lower = closer, 0 disables).
+# Only add entries backed by actual measurement on that exact embedding model.
+# Measured with local:BAAI/bge-small-en-v1.5 on BREVORA_COMPLETE_PROJECT_GUIDE.pdf:
+# answerables 0.406-0.788 (n=26) vs. out-of-domain irrelevant queries 1.072-1.096 (n=3).
+_CALIBRATED_MAX_VECTOR_DISTANCE = {
+    "local:BAAI/bge-small-en-v1.5": 0.95,
+}
+
+
+def resolve_max_vector_distance(embed_id=EMBED_ID, raw_value=None):
+    """Return the effective FAISS L2^2 relevance cutoff for embed_id.
+
+    - If MAX_VECTOR_DISTANCE is explicitly set (non-empty), honor it (0 disables).
+    - Otherwise, use a calibrated default only when one exists for embed_id;
+      for uncalibrated providers/models (e.g. Gemini), return 0.0 (disabled).
+    """
+    if raw_value is None:
+        raw_value = os.environ.get("MAX_VECTOR_DISTANCE", "")
+    raw_str = str(raw_value).strip()
+    if raw_str:
+        val = float(raw_str)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"MAX_VECTOR_DISTANCE must be finite and >= 0 (0 disables), got {val}")
+        return val
+    return _CALIBRATED_MAX_VECTOR_DISTANCE.get(embed_id, 0.0)
+
+
+MAX_VECTOR_DISTANCE = resolve_max_vector_distance(EMBED_ID)
+NOT_FOUND_TEXT = "Not found in your documents."
 
 MODES = ("sim", "mmr", "hybrid", "rerank")
 SUPPORTED_TYPES = ["pdf", "docx", "pptx", "txt", "md"]
@@ -91,9 +166,26 @@ class LocalEmbeddings(Embeddings):
         return self.model.encode(self.prefix + text, normalize_embeddings=True).tolist()
 
 
+def validate_config(require_llm=True, require_embed=True):
+    """Fail fast with a clear message when a required provider API key is missing."""
+    missing = []
+    if require_llm and LLM_PROVIDER == "groq" and not os.environ.get("GROQ_API_KEY"):
+        missing.append("GROQ_API_KEY")
+    if (
+        (require_llm and LLM_PROVIDER == "gemini") or (require_embed and EMBED_PROVIDER == "gemini")
+    ) and not os.environ.get("GEMINI_API_KEY"):
+        missing.append("GEMINI_API_KEY")
+    if missing:
+        keys = ", ".join(missing)
+        raise RuntimeError(
+            f"Missing required environment variable(s): {keys}. Copy .env.example to .env and set them."
+        )
+
+
 def make_embeddings():
     if EMBED_PROVIDER == "local":
         return LocalEmbeddings()
+    validate_config(require_llm=False, require_embed=True)
     from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
     return GoogleGenerativeAIEmbeddings(model=EMBED_MODEL)
@@ -104,6 +196,19 @@ def get_embeddings():
     if _embeddings is None:
         _embeddings = make_embeddings()
     return _embeddings
+
+
+class _LazyEmbeddings(Embeddings):
+    """Defers instantiating the real embedding model until the first embed call."""
+
+    def embed_documents(self, texts):
+        return get_embeddings().embed_documents(texts)
+
+    def embed_query(self, text):
+        return get_embeddings().embed_query(text)
+
+    def __call__(self, text):
+        return self.embed_query(text)
 
 
 # ----------------------------------------------------------------------------
@@ -124,9 +229,18 @@ def _pseudo_pages(text, size=3000):
 
 
 def _doc(text, name, index, label):
-    return Document(
-        page_content=text, metadata={"source": name, "page": index, "label": label}
-    )
+    return Document(page_content=text, metadata={"source": name, "page": index, "label": label})
+
+
+def validate_upload(name, size_bytes, data_head=None):
+    """Reject unsupported extensions, oversized uploads, and non-PDF files disguised as .pdf."""
+    ext = Path(name).suffix.lower().lstrip(".")
+    if ext not in SUPPORTED_TYPES:
+        raise ValueError(f"Unsupported file type: .{ext}")
+    if MAX_UPLOAD_MB > 0 and size_bytes > MAX_UPLOAD_MB * 1024 * 1024:
+        raise ValueError(f"'{name}' exceeds the {MAX_UPLOAD_MB} MB upload size limit.")
+    if ext == "pdf" and data_head is not None and not data_head.startswith(b"%PDF-"):
+        raise ValueError(f"Invalid PDF file '{name}': missing %PDF- header.")
 
 
 def load_file(path):
@@ -136,16 +250,33 @@ def load_file(path):
     docs = []
 
     if ext == "pdf":
-        for i, d in enumerate(PyPDFLoader(str(path)).load()):
-            if d.page_content.strip():
-                docs.append(_doc(d.page_content.strip(), name, i, f"p.{i + 1}"))
+        with path.open("rb") as fh:
+            head = fh.read(5)
+        validate_upload(name, path.stat().st_size, head)
+        from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
+
+        try:
+            reader = PdfReader(str(path))
+            if reader.is_encrypted:
+                raise ValueError(
+                    f"'{name}' is encrypted or password-protected. Please unlock it and try again."
+                )
+            for i, page in enumerate(reader.pages):
+                text = (page.extract_text() or "").strip()
+                if text:
+                    docs.append(_doc(text, name, i, f"p.{i + 1}"))
+        except ValueError:
+            raise
+        except (PdfReadError, OSError, KeyError, TypeError) as e:
+            logger.warning("Failed to parse PDF %s (%s)", name, type(e).__name__)
+            raise ValueError(f"Could not read '{name}': the PDF appears corrupted or malformed.") from e
     elif ext == "pptx":
         from pptx import Presentation
 
         for i, slide in enumerate(Presentation(str(path)).slides):
             parts = [
-                s.text_frame.text for s in slide.shapes
-                if s.has_text_frame and s.text_frame.text.strip()
+                s.text_frame.text for s in slide.shapes if s.has_text_frame and s.text_frame.text.strip()
             ]
             if parts:
                 docs.append(_doc("\n".join(parts), name, i, f"slide {i + 1}"))
@@ -189,7 +320,7 @@ def _tokens(text):
 
 
 _TOC_LINE = re.compile(
-    r"(?:\.\s?){3,}\s*\d{1,4}\s*$"                                   # dot leaders ..... 12
+    r"(?:\.\s?){3,}\s*\d{1,4}\s*$"  # dot leaders ..... 12
     r"|^\s*(?:chapter|section|\d+(?:\.\d+)*)\b.{3,80}\s\d{1,3}\s*$",  # '1.2 Hardware Interface 12'
     re.IGNORECASE,
 )
@@ -213,22 +344,58 @@ class _Throttle:
     def __init__(self, per_min):
         self.per_min = per_min
         self.events = []  # (time, tokens)
+        self._lock = threading.Lock()
 
     def wait(self, tokens, on_wait=None):
+        warned_oversized = False
         while True:
-            now = time.time()
-            self.events = [(t, k) for t, k in self.events if now - t < 60]
-            used = sum(k for _, k in self.events)
-            if not self.events or used + tokens <= self.per_min:
-                break
-            pause = 60 - (now - self.events[0][0]) + 0.5
+            pause = 0.0
+            with self._lock:
+                now = time.time()
+                self.events = [(t, k) for t, k in self.events if now - t < 60]
+                used = sum(k for _, k in self.events)
+                if tokens > self.per_min and not warned_oversized:
+                    logger.warning(
+                        "Single embedding batch (%d tokens) exceeds per-minute budget (%d); "
+                        "sending once the window clears.",
+                        tokens,
+                        self.per_min,
+                    )
+                    warned_oversized = True
+                if not self.events or used + tokens <= self.per_min:
+                    self.events.append((now, tokens))
+                    return
+                pause = 60 - (now - self.events[0][0]) + 0.5
+            # Never hold the lock while invoking callbacks or sleeping.
             if on_wait:
                 on_wait(int(pause) + 1)
             time.sleep(max(pause, 1))
-        self.events.append((time.time(), tokens))
 
 
 _THROTTLE = _Throttle(EMBED_TOKENS_PER_MIN)
+
+
+class RerankerUnavailableError(RuntimeError):
+    """Raised only when the optional sentence-transformers reranker package is missing."""
+
+
+_rerankers = {}
+_rerankers_lock = threading.Lock()
+
+
+def get_reranker(model_name=RERANK_MODEL):
+    """Load and cache the cross-encoder reranker safely across Searcher instances."""
+    if model_name not in _rerankers:
+        with _rerankers_lock:
+            if model_name not in _rerankers:
+                try:
+                    from sentence_transformers import CrossEncoder
+                except ImportError as e:
+                    raise RerankerUnavailableError(
+                        "Rerank mode needs: pip install sentence-transformers"
+                    ) from e
+                _rerankers[model_name] = CrossEncoder(model_name)
+    return _rerankers[model_name]
 
 
 # ----------------------------------------------------------------------------
@@ -258,9 +425,7 @@ class Searcher:
 
     def _hybrid(self, query, k, pool=20):
         """Reciprocal rank fusion of vector and BM25 rankings."""
-        vec = self.vector.similarity_search_by_vector(
-            self.embed(query), k=min(pool, len(self.docs))
-        )
+        vec = self.vector.similarity_search_by_vector(self.embed(query), k=min(pool, len(self.docs)))
         kw = self._bm25_top(query, pool)
         fused, by_key = {}, {}
         for ranking in (vec, kw):
@@ -278,11 +443,7 @@ class Searcher:
 
     def _load_reranker(self):
         if self._reranker is None:
-            try:
-                from sentence_transformers import CrossEncoder
-            except ImportError as e:
-                raise RuntimeError("Rerank mode needs: pip install sentence-transformers") from e
-            self._reranker = CrossEncoder(RERANK_MODEL)
+            self._reranker = get_reranker(RERANK_MODEL)
         return self._reranker
 
     def rerank_scores(self, query, docs):
@@ -318,9 +479,7 @@ class Searcher:
     def search(self, query, mode=DEFAULT_MODE, k=TOP_K):
         k = min(k, len(self.docs))
         if mode == "sim":
-            docs = self.vector.similarity_search_by_vector(
-                self.embed(query), k=min(k + 8, len(self.docs))
-            )
+            docs = self.vector.similarity_search_by_vector(self.embed(query), k=min(k + 8, len(self.docs)))
             return self._drop_toc(docs, k)
         if mode == "mmr":
             docs = self.vector.max_marginal_relevance_search_by_vector(
@@ -338,26 +497,40 @@ class Searcher:
 
 
 def rerank_available():
-    try:
-        import sentence_transformers  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return importlib.util.find_spec("sentence_transformers") is not None
 
 
 # ----------------------------------------------------------------------------
 # KnowledgeBase: the documents of ONE chat
 # ----------------------------------------------------------------------------
+def _ensure_trusted_index_path(path):
+    """Allow pickle deserialization only for indexes inside the app's configured data directory."""
+    trusted_root = Path(os.environ.get("NOTES_DATA_DIR", "data")).resolve()
+    resolved = Path(path).resolve()
+    try:
+        resolved.relative_to(trusted_root)
+    except ValueError as e:
+        raise ValueError(
+            f"Refusing to load FAISS pickle index outside trusted data directory ({trusted_root}): {resolved}"
+        ) from e
+
+
 class KnowledgeBase:
-    def __init__(self, path, embeddings=None, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP,
-                 embed_id=None, rate_limited=None):
+    def __init__(
+        self,
+        path,
+        embeddings=None,
+        chunk_size=CHUNK_SIZE,
+        overlap=CHUNK_OVERLAP,
+        embed_id=None,
+        rate_limited=None,
+    ):
         self.path = Path(path)
-        self.embeddings = embeddings or get_embeddings()
+        self._embeddings = embeddings
+        self.embeddings = embeddings if embeddings is not None else _LazyEmbeddings()
         self.embed_id = embed_id or EMBED_ID
         self.rate_limited = (EMBED_PROVIDER == "gemini") if rate_limited is None else rate_limited
-        self.splitter = RecursiveCharacterTextSplitter(
-            chunk_size=chunk_size, chunk_overlap=overlap
-        )
+        self.splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=overlap)
         self.vector = None
         self.stale = False  # True: index was built with a different embedding model
         self._searcher = None
@@ -365,7 +538,10 @@ class KnowledgeBase:
             if self._saved_embed_id() != self.embed_id:
                 self.stale = True
             else:
-                # Indexes are only loaded from local directories written by this app.
+                # Security note: FAISS.load_local uses Python pickle (index.pkl), which can execute
+                # arbitrary code on untrusted files. Only deserialize indexes created by this app
+                # inside NOTES_DATA_DIR (never load downloaded or user-supplied index directories).
+                _ensure_trusted_index_path(self.path)
                 self.vector = FAISS.load_local(
                     str(self.path), self.embeddings, allow_dangerous_deserialization=True
                 )
@@ -391,9 +567,7 @@ class KnowledgeBase:
     def chunk_count(self, name=None):
         if self.vector is None:
             return 0
-        return sum(
-            1 for d in self.vector.docstore._dict.values() if name is None or src(d) == name
-        )
+        return sum(1 for d in self.vector.docstore._dict.values() if name is None or src(d) == name)
 
     @property
     def searcher(self):
@@ -426,13 +600,44 @@ class KnowledgeBase:
                 time.sleep(pause)
 
     def _save(self):
-        self._searcher = None
         if self.vector is None or not self.vector.docstore._dict:
             self.reset()
             return
-        self.path.mkdir(parents=True, exist_ok=True)
-        self.vector.save_local(str(self.path))
-        (self.path / "embed.json").write_text(json.dumps({"id": self.embed_id}))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tag = uuid.uuid4().hex[:8]
+        staging = self.path.parent / f".{self.path.name}.tmp.{tag}"
+        backup = self.path.parent / f".{self.path.name}.bak.{tag}"
+        staging.mkdir(parents=True, exist_ok=False)
+        try:
+            # Stage all index files into a sibling directory on the same volume so a partial
+            # write inside save_local() or embed.json never touches the existing valid index.
+            self.vector.save_local(str(staging))
+            (staging / "embed.json").write_text(json.dumps({"id": self.embed_id}), encoding="utf-8")
+            for required in ("index.faiss", "index.pkl", "embed.json"):
+                target = staging / required
+                if not target.exists() or target.stat().st_size == 0:
+                    raise OSError(f"Staged index file is missing or empty: {required}")
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+        # Windows cannot replace a non-empty directory in place, so move the old directory
+        # aside to a same-volume backup, move staging into place, and restore on failure.
+        had_existing = self.path.exists()
+        moved_old = False
+        try:
+            if had_existing:
+                self.path.rename(backup)
+                moved_old = True
+            staging.rename(self.path)
+        except Exception:
+            if moved_old and backup.exists() and not self.path.exists():
+                backup.rename(self.path)
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        if moved_old:
+            shutil.rmtree(backup, ignore_errors=True)
+        self._searcher = None
 
     def add_file(self, path, progress=None, on_wait=None):
         """Index a file. Returns the number of chunks. Never leaves a half-indexed file."""
@@ -442,13 +647,15 @@ class KnowledgeBase:
             raise ValueError(f"'{name}' is already attached to this chat.")
         try:
             for i in range(0, len(chunks), EMBED_BATCH):
-                self._add_batch(chunks[i:i + EMBED_BATCH], on_wait)
+                self._add_batch(chunks[i : i + EMBED_BATCH], on_wait)
                 if progress:
                     progress(min(i + EMBED_BATCH, len(chunks)), len(chunks))
+            self._save()
         except Exception:
             self._remove(name)
+            if self.vector is not None and not self.vector.docstore._dict:
+                self.vector = None
             raise
-        self._save()
         return len(chunks)
 
     def _remove(self, name):
@@ -488,11 +695,13 @@ _llms = {}
 
 def get_llm(name):
     if name not in _llms:
+        validate_config(require_llm=True, require_embed=False)
         if LLM_PROVIDER == "groq":
             from langchain_groq import ChatGroq
 
             _llms[name] = ChatGroq(
-                model=name, temperature=0.2,
+                model=name,
+                temperature=0.2,
                 max_tokens=int(os.environ.get("GROQ_MAX_TOKENS", 3000)),
             )
         else:
@@ -553,7 +762,7 @@ class _ThinkFilter:
                 if idx != -1:
                     if idx:
                         out.append(self.buf[:idx])
-                    self.buf = self.buf[idx + len(self._OPEN):]
+                    self.buf = self.buf[idx + len(self._OPEN) :]
                     self.in_think = True
                     continue
                 keep = self._prefix_len(self.buf, self._OPEN)
@@ -564,11 +773,11 @@ class _ThinkFilter:
                 break
             idx = self.buf.find(self._CLOSE)
             if idx != -1:
-                self.buf = self.buf[idx + len(self._CLOSE):]
+                self.buf = self.buf[idx + len(self._CLOSE) :]
                 self.in_think = False
                 continue
             keep = self._prefix_len(self.buf, self._CLOSE)
-            self.buf = self.buf[len(self.buf) - keep:] if keep else ""
+            self.buf = self.buf[len(self.buf) - keep :] if keep else ""
             break
         return "".join(out)
 
@@ -593,15 +802,6 @@ def _retry_seconds(msg):
 
 
 _dead_models = set()  # models that do not exist / are not allowed for this key
-
-
-_SECRET_PATTERNS = re.compile(
-    r"(?:gsk_[A-Za-z0-9]+|AIza[0-9A-Za-z_-]+|sk-[A-Za-z0-9_-]+|Bearer\s+\S+)"
-)
-
-
-def _redact_secrets(msg):
-    return _SECRET_PATTERNS.sub("[REDACTED]", msg)
 
 
 def _short_error(msg):
@@ -715,7 +915,7 @@ def format_context(docs):
 
 
 def _history_text(history, turns=2):
-    msgs = [m for m in (history or []) if m.get("kind", "text") == "text"][-turns * 2:]
+    msgs = [m for m in (history or []) if m.get("kind", "text") == "text"][-turns * 2 :]
     return "\n".join(f"{m['role'].title()}: {m['content'][:600]}" for m in msgs)
 
 
@@ -748,8 +948,11 @@ def ask_prompt(query, docs, history=None, retry=False):
         "state what is missing. A table of contents or list of figures is not an answer. "
         "Reply exactly 'Not found in your documents.' only when the context contains "
         "nothing relevant to the question."
-        + (" This is a second attempt with a wider context: read all of it carefully before "
-           "giving up." if retry else "")
+        + (
+            " This is a second attempt with a wider context: read all of it carefully before giving up."
+            if retry
+            else ""
+        )
         + "\n\n"
         + (f"Conversation so far:\n{convo}\n\n" if convo else "")
         + f"Context:\n{format_context(docs)}\n\nQuestion: {query}"
@@ -765,9 +968,22 @@ def retrieve(kb, query, mode=DEFAULT_MODE, history=None, k=TOP_K, expand=True, m
     if searcher is None:
         return []
     q = _retrieval_query(query, history)
+    if MAX_VECTOR_DISTANCE > 0:
+        # LangChain FAISS returns L2^2 distance on IndexFlatL2 (lower = closer).
+        top = searcher.vector.similarity_search_with_score_by_vector(searcher.embed(q), k=1)
+        if not top or float(top[0][1]) > MAX_VECTOR_DISTANCE:
+            logger.info(
+                "Query rejected by relevance threshold (top_dist=%.3f > %.3f)",
+                float(top[0][1]) if top else -1.0,
+                MAX_VECTOR_DISTANCE,
+            )
+            return []
     try:
         docs = searcher.search(q, mode=mode, k=k)
-    except RuntimeError:  # rerank without sentence-transformers: fall back quietly
+    except RerankerUnavailableError:
+        if mode != "rerank":
+            raise
+        logger.warning("Optional reranker unavailable; falling back from 'rerank' to 'hybrid'.")
         docs = searcher.search(q, mode="hybrid", k=k)
     cap = MAX_CONTEXT_CHARS if max_chars is None else max_chars
     if EXPAND_NEIGHBORS and expand:
@@ -804,6 +1020,8 @@ def _shrinking_stream(build_fn):
     """Settle model fallback and 413 shrinking before returning (generator, final_docs)."""
     for i, (cap, use_history, mt) in enumerate(_SHRINK_ATTEMPTS):
         prompt, docs = build_fn(cap, use_history)
+        if prompt is None:
+            return iter((NOT_FOUND_TEXT,)), []
         gen = stream_llm(prompt, max_tokens=mt)
         try:
             first = next(gen)
@@ -827,6 +1045,8 @@ def answer(kb, query, mode=DEFAULT_MODE, history=None):
     def run(cap, use_history, mt):
         h = history if use_history else None
         docs = retrieve(kb, query, mode, h, max_chars=cap)
+        if not docs:
+            return NOT_FOUND_TEXT, []
         return call_llm(ask_prompt(query, docs, h), max_tokens=mt), docs
 
     text, docs = _shrinking(run)
@@ -841,9 +1061,12 @@ def answer(kb, query, mode=DEFAULT_MODE, history=None):
 
 def answer_stream(kb, query, mode=DEFAULT_MODE, history=None, retry=False, k=TOP_K):
     """Retrieve and prime streaming answer; returns (text_generator, final_docs)."""
+
     def build(cap, use_history):
         h = history if use_history else None
         docs = retrieve(kb, query, mode, h, k=k, max_chars=cap)
+        if not docs:
+            return None, []
         return ask_prompt(query, docs, h, retry=retry), docs
 
     return _shrinking_stream(build)
@@ -867,6 +1090,8 @@ def summarize(kb, topic, mode=DEFAULT_MODE):
 
     def run(cap, use_history, mt):
         docs = retrieve(kb, topic, mode, k=10, max_chars=cap)
+        if not docs:
+            return NOT_FOUND_TEXT, []
         return call_llm(summarize_prompt(topic, docs), max_tokens=mt), docs
 
     return _shrinking(run)
@@ -878,6 +1103,8 @@ def summarize_stream(kb, topic, mode=DEFAULT_MODE):
 
     def build(cap, use_history):
         docs = retrieve(kb, topic, mode, k=10, max_chars=cap)
+        if not docs:
+            return None, []
         return summarize_prompt(topic, docs), docs
 
     return _shrinking_stream(build)
@@ -889,7 +1116,7 @@ def parse_quiz(text):
     if a == -1 or b == -1:
         return None
     try:
-        data = json.loads(t[a:b + 1])
+        data = json.loads(t[a : b + 1])
     except json.JSONDecodeError:
         return None
     out = []
@@ -898,12 +1125,14 @@ def parse_quiz(text):
             opts = [str(o) for o in it["options"]]
             ai = int(it["answer_index"])
             if len(opts) >= 2 and 0 <= ai < len(opts):
-                out.append({
-                    "question": str(it["question"]),
-                    "options": opts,
-                    "answer_index": ai,
-                    "explanation": str(it.get("explanation", "")),
-                })
+                out.append(
+                    {
+                        "question": str(it["question"]),
+                        "options": opts,
+                        "answer_index": ai,
+                        "explanation": str(it.get("explanation", "")),
+                    }
+                )
         except (KeyError, TypeError, ValueError):
             continue
     return out or None
@@ -915,6 +1144,8 @@ def make_quiz(kb, topic, mode=DEFAULT_MODE, n=5):
 
     def run(cap, use_history, mt):
         docs = retrieve(kb, topic, mode, k=8, max_chars=cap)
+        if not docs:
+            return NOT_FOUND_TEXT, []
         prompt = (
             f"Create {n} multiple-choice questions to test understanding of: {topic}\n"
             "Use only the context. Each question needs 4 options with exactly one correct. "
@@ -937,9 +1168,9 @@ def cited_sources(text, docs):
     """Chunks whose file + page label appear in the answer (falls back to all)."""
     low = text.lower()
     hit = [
-        d for d in docs
-        if src(d).lower() in low
-        and re.search(rf"(?<![\w.]){re.escape(loc(d).lower())}(?!\d)", low)
+        d
+        for d in docs
+        if src(d).lower() in low and re.search(rf"(?<![\w.]){re.escape(loc(d).lower())}(?!\d)", low)
     ]
     return hit or docs
 

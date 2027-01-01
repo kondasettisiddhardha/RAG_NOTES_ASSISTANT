@@ -1,4 +1,5 @@
 """Stage 1 tests: streaming LLM, <think> filtering, shrinking, and Not-found retry."""
+
 import pytest
 
 import RAG
@@ -8,7 +9,9 @@ from tests.conftest import FakeEmbeddings, FakeLLM
 def _make_kb(tmp_path, texts):
     txt = tmp_path / "notes.txt"
     txt.write_text("\n\n".join(texts), encoding="utf-8")
-    kb = RAG.KnowledgeBase(tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False)
+    kb = RAG.KnowledgeBase(
+        tmp_path / "idx", embeddings=FakeEmbeddings(), embed_id="fake:bow", rate_limited=False
+    )
     kb.add_file(txt)
     return kb
 
@@ -55,6 +58,7 @@ def test_stream_llm_fallback_before_first_piece_and_dead_model(monkeypatch):
     def get_llm(name):
         calls.append(name)
         if name == "dead":
+
             def fail_dead(p, **kw):
                 raise RuntimeError("model_not_found: bad model")
                 yield  # pragma: no cover
@@ -63,6 +67,7 @@ def test_stream_llm_fallback_before_first_piece_and_dead_model(monkeypatch):
         if name == "empty":
             return FakeLLM(stream_fn=lambda p, **kw: ["<think>only thought</think>", "   "])
         if name == "ratelimited":
+
             def fail_429(p, **kw):
                 raise RuntimeError("429 Rate limit reached: Limit 6000, Requested 7000")
                 yield  # pragma: no cover
